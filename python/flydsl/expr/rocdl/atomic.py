@@ -155,10 +155,28 @@ def _check_flat_target(dst):
         )
 
 
+def _base_address_i64(dst, llvm_as):
+    """Base address of a fly memref / plain memref / pointer, as an ``i64``.
+
+    Same primitives ``expr/rocdl/tdm_ops.py`` uses. Inlined rather than shared with
+    ``kernels.common.buffer_ops.extract_base_index``, because ``expr/`` must not
+    import from ``kernels/``.
+    """
+    from ..._mlir.dialects import fly as _fly
+    from ..._mlir.dialects import memref as _memref
+
+    i64 = ir.IntegerType.get_signless(64)
+    raw = as_ir_value(dst)
+    try:
+        ir.MemRefType(raw.type)
+    except ValueError:
+        ptr = _fly.extract_aligned_pointer_as_index(ir.Type.parse(f"!llvm.ptr<{llvm_as}>"), raw)
+        return llvm.PtrToIntOp(i64, ptr).result
+    return std_arith.IndexCastOp(i64, _memref.extract_aligned_pointer_as_index(raw)).result
+
+
 def _elem_ptr(dst, index, elem_ty):
     """Raw ``!llvm.ptr<AS>`` for element ``index`` of tensor/pointer ``dst``."""
-    from ..buffer_ops import extract_base_index
-
     _check_flat_target(dst)
     space = address_space_from_attr(dst.type.address_space)
     llvm_as = _LLVM_ADDRESS_SPACE.get(space)
@@ -167,8 +185,7 @@ def _elem_ptr(dst, index, elem_ty):
 
     i64 = ir.IntegerType.get_signless(64)
     idx_ty = ir.IndexType.get()
-    base = extract_base_index(dst, llvm_as)
-    base = std_arith.IndexCastOp(i64, base).result
+    base = _base_address_i64(dst, llvm_as)
 
     # A Python int folds straight into the byte offset. Note `as_ir_value` would
     # materialize it as an *i32* constant, so it has to be handled first.
