@@ -39,6 +39,54 @@ it two ways: GPU selection uses `rocm-smi` (not torch), and softmax runs a modes
 `ROCDSL_SOFTMAX_SHAPES` so its default ~1 GB shape doesn't trip the quirk. The softmax **kernel**
 itself compiles and runs correctly on gfx90a.
 
+## Persistent kernels: keep the claim and the loop-exit flag out of divergent branches
+
+A persistent grid (workgroups looping on a shared cursor until the work runs out) can be
+made to **hang** on this toolchain by an innocuous-looking spelling. The pattern that
+breaks:
+
+```python
+running = fx.Int32(1)
+while running == 1:
+    claimed = fx.Int32(0)
+    if lane == 0:                                    # divergent claim
+        claimed = fx.atomic_add(cursors, 0, 1)
+    slot = fx.wave_broadcast(claimed, src_lane=0)
+    if slot >= ntasks:
+        running = fx.Int32(0)                        # exit flag set inside an scf.if
+    else:
+        ...
+```
+
+The emitted MLIR is correct — one `scf.while` with `running` threaded through both
+`scf.if` results. The AMDGPU structurizer nevertheless splits it into a **two-level loop
+nest** whose inner level re-runs the body with the broadcast source reset to 0 and
+**without re-running the claim**, so `slot` sticks at 0 and the workgroup never advances.
+Writing the same thing with `block=(1,1,1)`, or with a wave-uniform claim, compiles to a
+single-level loop and runs correctly — the trigger needs *both* the lane-divergent claim
+feeding `wave_broadcast` and the `scf.if`-assigned exit flag.
+
+Two rules make it robust:
+
+1. **Predicate the claim's value, not its control flow.** Every lane issues the atomic;
+   only the leader adds a nonzero amount, so the leader's returned old value is the claim
+   and the wave takes no branch:
+
+   ```python
+   inc = fx.Int32(fx.arith.select(lane == 0, fx.Int32(1), fx.Int32(0)))
+   claimed = fx.atomic_add(cursors, 0, inc, scope="device")
+   slot = fx.wave_broadcast(claimed, src_lane=0)
+   ```
+
+2. **Compute the exit flag as a value**, `running = select(cond, 1, 0)`, rather than
+   assigning it inside an `scf.if`.
+
+Lane-divergent `if` blocks *inside* the body (the task itself, the retire step) are fine —
+it is specifically the claim and the exit condition that must stay uniform.
+`tests/kernels/test_persistent_queue.py` is the regression test: an MPMC ready-queue over
+a layered task graph, run at grid sizes up to 4×#CU with a bounded spin so a regression
+fails instead of wedging the GPU.
+
 ## Status
 
 All gfx90a bring-up work (Tiers 0–2, int8 enablement, split-K HGEMM port) is **complete**.
