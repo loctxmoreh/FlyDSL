@@ -218,3 +218,20 @@ def test_cross_workgroup_release_acquire_never_sees_a_stale_payload(mode):
         handoff(payload, flag, bad, grid, block, PAYLOAD // block, mode, stream=stream)
         torch.cuda.synchronize()
         assert bad.item() == 0, f"{mode}: consumer observed a stale/torn payload"
+
+
+@flyc.kernel
+def rank2_kernel(counter: fx.Tensor):
+    fx.atomic_add(counter, 0, 1)
+
+
+@flyc.jit
+def rank2(counter: fx.Tensor, stream: fx.Stream = fx.Stream(None)):
+    rank2_kernel(counter).launch(grid=(1, 1, 1), block=(64, 1, 1), stream=stream)
+
+
+def test_multi_dimensional_target_is_rejected():
+    """`index` is a flat offset from the base, so a 2-D target must not be accepted."""
+    counter = torch.zeros(4, 4, dtype=torch.int32, device="cuda")
+    with pytest.raises(TypeError, match="must be rank-1"):
+        rank2(counter, stream=torch.cuda.current_stream())

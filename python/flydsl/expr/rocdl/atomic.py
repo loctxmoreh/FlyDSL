@@ -14,6 +14,11 @@ Everything lowers to ``llvm.atomicrmw`` / ``llvm.cmpxchg`` / atomic
 string, so the backend picks the right ``global_atomic_*`` / ``ds_*``
 instruction and cache-bypass bits for the target.
 
+``index`` is a plain element offset from the target's *base* address; the
+tensor's layout is not applied. Targets are therefore required to be rank-1 and
+unit-stride (see :func:`_check_flat_target`) rather than silently addressing the
+wrong element through a 2-D or strided view.
+
 NOTE (gfx90a / CDNA2): the chip has agent(device)-scope integer atomics and RMW
 with ``glc``, but no ``sc0``/``sc1`` cache-control bits, so *system* scope
 (coherent with the host or a peer GPU) cannot be expressed. ``scope="sys"``
@@ -121,10 +126,40 @@ def _int_type_of(dst):
     return elem
 
 
+def _check_flat_target(dst):
+    """Require a flat, unit-stride target.
+
+    ``index`` is a plain element offset from the target's *base* address: the
+    tensor's layout is not applied, so a multi-dimensional or strided view would
+    address the wrong element. Reject those instead of mis-addressing silently.
+    Pointers carry no layout and are always flat.
+    """
+    layout = getattr(dst, "layout", None)
+    if layout is None:
+        return
+    try:
+        stride = dst.stride.to_py_value()
+    except Exception:
+        return
+    if isinstance(stride, tuple):
+        raise TypeError(
+            f"atomics take a flat element index from the target's base and do not apply its "
+            f"layout, so the target must be rank-1; got {layout}. Pass a flattened view "
+            f"(e.g. fx.make_view(fx.get_iter(t), fx.make_layout(n, 1))) and compute the "
+            f"index yourself."
+        )
+    if not (isinstance(stride, int) and stride == 1):
+        raise TypeError(
+            f"atomics require a unit-stride target, got stride {stride} in {layout}; "
+            f"a strided view would address the wrong element."
+        )
+
+
 def _elem_ptr(dst, index, elem_ty):
     """Raw ``!llvm.ptr<AS>`` for element ``index`` of tensor/pointer ``dst``."""
     from ..buffer_ops import extract_base_index
 
+    _check_flat_target(dst)
     space = address_space_from_attr(dst.type.address_space)
     llvm_as = _LLVM_ADDRESS_SPACE.get(space)
     if llvm_as is None:
