@@ -7,7 +7,7 @@
 
 import pytest
 
-from flydsl._mlir.dialects import arith, func
+from flydsl._mlir.dialects import arith, func, scf
 from flydsl._mlir.ir import Context, FunctionType, InsertionPoint, IntegerType, Location, Module
 from flydsl.compiler.ast_rewriter import InsertEmptyYieldForSCFFor
 from flydsl.expr.numeric import Int32
@@ -216,3 +216,87 @@ def test_ast_rewrite_for_multi_var_generates_dispatch():
 
     ASTRewriter.transform(sample)
     assert "scf_for_dispatch" in sample.__globals__
+
+
+def test_scf_for_dispatch_passes_through_non_carryable_optional_names():
+    """A method-call receiver that cannot round-trip stays a captured constant.
+
+    ``TiledCopy``/``ThrCopy``/``ThrMma`` are MLIR-backed but cannot be rebuilt from
+    a single SSA value, so promoting them to iter_args (which auto-inference used to
+    do for any ``obj.method()`` receiver) failed in ``as_dsl_value``. They are
+    kernel-invariant, so the dispatcher must hand the body the original object and
+    leave them out of the loop signature.
+    """
+
+    class _NeedsExtraCtorArg:
+        # Stand-in for ThrCopy/ThrMma: MLIR-backed, but the constructor needs more
+        # than the SSA value, so as_dsl_value(block_arg, exemplar) cannot rebuild it.
+        def __init__(self, value, extra):
+            self._value = value
+            self.extra = extra
+
+        def ir_value(self):
+            return self._value
+
+        @classmethod
+        def __construct_from_ir_values__(cls, values, exemplar=None):
+            return cls(values[0])  # TypeError: missing 'extra' — ThrCopy's exact failure
+
+    with Context(), Location.unknown():
+        module = Module.create()
+        i32 = IntegerType.get_signless(32)
+        with InsertionPoint(module.body):
+            f = func.FuncOp("test_optional_passthrough", FunctionType.get([], [i32]))
+            entry = f.add_entry_block()
+            with InsertionPoint(entry):
+                acc = Int32(arith.ConstantOp(i32, 0).result)
+                atom = _NeedsExtraCtorArg(arith.ConstantOp(i32, 5).result, extra="captured")
+                seen = {}
+
+                def body_fn(iv, names, acc, atom):
+                    seen["atom"] = atom
+                    seen["names"] = names
+                    one = Int32(arith.ConstantOp(i32, 1).result)
+                    return {"acc": acc + one}
+
+                result = InsertEmptyYieldForSCFFor.scf_for_dispatch(
+                    0,
+                    4,
+                    1,
+                    body_fn,
+                    result_names=("acc", "atom"),
+                    result_values=(acc, atom),
+                    optional_names=("atom",),
+                )
+
+                assert seen["atom"] is atom, "captured atom must be passed through unchanged"
+                assert seen["names"] == ("acc",), "atom must not appear in the loop-carried names"
+                acc_out, atom_out = result
+                assert atom_out is atom
+                func.ReturnOp([acc_out.ir_value()])
+
+        assert module.operation.verify()
+        ir_text = str(module)
+        assert "scf.for" in ir_text
+        assert "-> (i32)" in ir_text, "only acc should be loop-carried"
+
+
+def test_scf_range_with_empty_init_yields_bare_induction_variable():
+    """``range(a, b, c, init=[])`` carries no state, so it must yield just the iv.
+
+    Yielding ``(iv, [])`` instead binds the whole tuple to a single loop target and
+    only surfaces later as a profile mismatch deep inside the body.
+    """
+    with Context(), Location.unknown():
+        module = Module.create()
+        with InsertionPoint(module.body):
+            f = func.FuncOp("test_empty_init", FunctionType.get([], []))
+            entry = f.add_entry_block()
+            with InsertionPoint(entry):
+                for target in InsertEmptyYieldForSCFFor.scf_range(0, 4, 1, init=[]):
+                    assert not isinstance(target, tuple), f"expected a bare iv, got {target!r}"
+                    scf.YieldOp([])
+                func.ReturnOp([])
+
+        assert module.operation.verify()
+        assert "scf.for" in str(module)

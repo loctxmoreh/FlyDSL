@@ -162,6 +162,8 @@ int32_t IntTupleAttr::rank(ArrayRef<int32_t> idxs) const {
 
 int32_t IntTupleAttr::depth() const {
   if (auto tupleAttr = dyn_cast<ArrayAttr>(this->getValue())) {
+    if (tupleAttr.empty())
+      return 1;
     int maxLeafDepth = at(0).depth();
     for (int i = 1; i < rank(); ++i) {
       maxLeafDepth = std::max(maxLeafDepth, at(i).depth());
@@ -453,6 +455,13 @@ void BasisAttr::print(::mlir::AsmPrinter &odsPrinter) const {
 
 void IntTupleAttr::print(::mlir::AsmPrinter &odsPrinter) const {
   if (auto tupleAttr = dyn_cast<ArrayAttr>(this->getValue())) {
+    // NOTE: an empty tuple is reachable (e.g. an ill-formed coord built from a
+    // user mistake). The printer runs inside diagnostics, so it must never
+    // assert -- that would turn a Python ValueError into a hard abort.
+    if (tupleAttr.empty()) {
+      odsPrinter << "()";
+      return;
+    }
     odsPrinter << "(";
     at(0).print(odsPrinter);
     for (int i = 1; i < rank(); ++i) {
