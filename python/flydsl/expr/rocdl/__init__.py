@@ -622,3 +622,25 @@ def ballot(res, pred, **kw):
 def readlane(res, src, lane, **kw):
     """Wrap ROCDL ``readlane`` with ``_to_ir`` coercion (Python ``int`` ok for ``lane``)."""
     return _ods_readlane(res=res, src0=_to_ir(src), src1=_to_ir(lane), **kw)
+
+
+@dsl_loc_tracing
+def wave_broadcast(val, src_lane=0):
+    """Broadcast ``val`` from lane ``src_lane`` to every lane of the wave.
+
+    Unlike :func:`readlane` / :func:`readfirstlane` this infers the result type
+    from ``val`` and returns a DSL value, so a wave leader can hand a claimed
+    task id to its wave with one call. ``src_lane`` may be a Python ``int`` or a
+    dynamic ``i32``; the lane index is required to be wave-uniform (the hardware
+    reads it from an SGPR).
+    """
+    from ..._mlir import ir as _ir
+    from ..typing import as_dsl_value
+
+    src = _to_ir(val)
+    if not isinstance(src.type, _ir.IntegerType) or src.type.width != 32:
+        raise TypeError(
+            f"wave_broadcast supports 32-bit integer values, got {src.type}; "
+            "split wider values into 32-bit halves and broadcast each."
+        )
+    return as_dsl_value(readlane(src.type, src, src_lane))
