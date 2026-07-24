@@ -7,18 +7,17 @@ Snapshot of the full test triage on gfx90a, validating the `dev/gfx90a` bring-up
 (runs on an MI250 — the remote repo has no gfx90a CI runner). The gate asserts **pass/skip only**:
 zero core dumps, pytest exit 0.
 
-**Last validated:** 2026-07-18, ROCm 7.2.2 / torch 2.10+rocm7.0, MI250 `gfx90a`.
+**Last validated:** 2026-07-25, ROCm 7.2.2 / torch 2.10+rocm7.0, MI250 `gfx90a`.
 
 ## Summary
 
 | Suite | Passed | Skipped | Failed | Crashes |
 |---|---:|---:|---:|---:|
 | examples 01–05 | 5 | 0 | 0 | 0 |
-| `tests/kernels` (¬large/¬bench/¬multi_gpu) | 250 | 2287 | 0 | 0 |
-| `tests/unit` + `tests/system` (¬large/¬bench/¬multi_gpu) | 816 | 6 | 0 | 0 |
-| **total** | **1071** | **2293** | **0** | **0** |
+| `tests/kernels` + `tests/unit` + `tests/system` + `tests/language` (¬large/¬bench/¬multi_gpu) | 1194 | 2293 | 0 | 0 |
+| **total** | **1199** | **2293** | **0** | **0** |
 
-(pytest-collected total 1066 pass / 2293 skip + 5 examples.)
+Plus 38/38 `tests/mlir` FileCheck tests.
 
 ## Why things skip (categorized — none are silent miscompiles)
 
@@ -29,6 +28,11 @@ Every skip/fail-fast names gfx90a and the missing feature. Main categories:
 - **bf16 split-K HGEMM (SPLIT_K>1) & bf16-output MoE** — no packed bf16 atomic (`pk_add_bf16`) on
   gfx90a (gfx942+). f16 split-K and bf16 SPLIT_K=1 work; only the bf16 atomic path fail-fasts.
 - **gfx1250 / RDNA-specific tests** — different arch families (self-skip).
+- **64/128-bit async global→LDS DMA** — CDNA2 only has `buffer_load_dword ... lds`; the
+  dwordx2/x4 forms are CDNA3+. `BufferCopyLDS` raises rather than letting the atom reach the
+  AMDGPU backend, which used to abort the *process* with `LLVM ERROR: Do not know how to
+  expand this operator's operand!`.
+- **`scope="sys"` atomics** — no `sc0`/`sc1` bits, so system scope cannot be expressed.
 - **`multi_gpu`, `large_shape`, `benchmark`** — deselected by the gate's marker filter.
 
 ## Known environment caveat (not an arch boundary)
@@ -122,6 +126,18 @@ fails instead of wedging the GPU.
 
 ## Status
 
-All gfx90a bring-up work (Tiers 0–2, int8 enablement, split-K HGEMM port) is **complete**.
-Remaining gaps are hardware-fundamental (no FP8/FP4/MX, no packed bf16 atomic, no CDNA4 ops) and
-fail-fast cleanly.
+All gfx90a bring-up work (Tiers 0–2, int8 enablement, split-K HGEMM port) is **complete**, as is
+the toolchain work needed to express a persistent megakernel on this arch:
+
+| Capability | State | Coverage |
+|---|---|---|
+| Runtime-bounded `scf.for` with tiled copy / MMA in the body | works; compile is O(1) in the trip count | `tests/kernels/test_dynamic_loop_gemm.py` |
+| Device-scope integer atomics, fences, `fx.wave_broadcast` | works | `tests/kernels/test_scalar_atomics.py` |
+| Persistent on-device MPMC ready-queue | works up to 4×#CU | `tests/kernels/test_persistent_queue.py` |
+| 32-bit async global→LDS DMA + double-buffered prefetch | works | `tests/kernels/test_lds_async_copy.py` |
+| Copy-atom ↔ MMA-fragment width mismatch | rejected at trace time | `tests/kernels/test_copy_atom_contiguity.py` |
+| Closure-sensitive JIT cache keys | fixed | `tests/unit/test_jit_cache_key_completeness.py` |
+| 64/128-bit async LDS DMA, `scope="sys"` atomics | fail-fast | as above |
+
+Remaining gaps are hardware-fundamental (no FP8/FP4/MX, no packed bf16 atomic, no CDNA4 ops, no
+`sc0`/`sc1` so no system-scope atomics) and fail-fast cleanly.
