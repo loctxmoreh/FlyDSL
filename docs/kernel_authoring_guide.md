@@ -539,6 +539,43 @@ from flydsl.expr import gpu
 gpu.barrier()
 ```
 
+### 8.1 Scalar atomics, fences, and cross-lane broadcast
+
+For lock-free cross-workgroup coordination — ready queues, dependency counters,
+flag protocols, persistent/megakernel schedulers — `fx` exposes scalar integer
+atomics that **return the pre-op value**:
+
+```python
+# All take (tensor_or_pointer, index, ...) plus scope= and ordering=.
+old = fx.atomic_add(counter, 0, 1, scope="device")            # ticket / cursor
+old = fx.atomic_sub(dep, task, 1, ordering="acq_rel")         # dependency retire
+old, ok = fx.atomic_cas(lock, 0, 0, 1, ordering="acquire")    # lock acquire
+v = fx.atomic_load(flag, 0, ordering="acquire")               # spin-acquire
+fx.atomic_store(flag, 0, 1, ordering="release")               # publish
+fx.fence(scope="device", ordering="release")                  # order plain accesses
+
+# Also: atomic_and / _or / _xor / _max / _min / _umax / _umin / _xchg.
+# Element type must be i32 or i64.
+
+# Broadcast a wave leader's value to every lane (readlane, so it is the *named*
+# lane, not the first active one).
+slot = fx.wave_broadcast(claimed, src_lane=0)
+```
+
+`scope=` is one of `"device"`/`"agent"`, `"workgroup"`/`"block"`,
+`"wave"`/`"wavefront"`, `"thread"`/`"singlethread"`, `"sys"`/`"system"`;
+`ordering=` is `"relaxed"`, `"acquire"`, `"release"`, `"acq_rel"`, or `"seq_cst"`.
+Illegal combinations (a `release` load, an `acquire` store) and scopes the target
+cannot express are rejected at trace time rather than miscompiled — on CDNA2 there
+are no `sc0`/`sc1` bits, so `scope="sys"` raises. See
+[`docs/gfx90a_triage.md`](gfx90a_triage.md) for the per-scope ISA mapping and for
+the persistent-loop authoring rules (keep the claim and the loop-exit flag out of
+lane-divergent branches).
+
+These are distinct from `fx.UniversalAtomic` / `fx.rocdl.BufferAtomic`, which are
+*copy atoms* for fire-and-forget reductions (split-K accumulation): those discard
+the pre-op value and pin the ordering to monotonic.
+
 ---
 
 ## 9. Compilation & Caching
