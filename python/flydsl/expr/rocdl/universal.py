@@ -48,6 +48,35 @@ BufferCopy64b = lambda cache_modifier=0: CopyOpCDNA3BufferCopyType.get(64, cache
 BufferCopy128b = lambda cache_modifier=0: CopyOpCDNA3BufferCopyType.get(128, cache_modifier)
 
 
+# Widest `buffer_load ... lds` (async global->LDS) each CDNA generation can issue.
+# CDNA2/CDNA1 only have the dword form; dwordx2/x4 to LDS arrived with CDNA3.
+_MAX_LDS_DMA_BITS = {"gfx90a": 32, "gfx908": 32, "gfx906": 32, "gfx900": 32}
+
+
+def _check_lds_dma_width(bit_size):
+    """Reject an LDS-DMA width the target chip cannot issue.
+
+    Without this the wide forms reach the AMDGPU backend and abort the *process*
+    with `LLVM ERROR: Do not know how to expand this operator's operand!` -- no
+    Python traceback, nothing to catch. Fail early with the source location and
+    the working alternative instead.
+    """
+    from ...runtime.device import get_rocm_arch
+
+    try:
+        arch = str(get_rocm_arch())
+    except Exception:
+        return
+    for prefix, max_bits in _MAX_LDS_DMA_BITS.items():
+        if arch.startswith(prefix) and int(bit_size) > max_bits:
+            raise NotImplementedError(
+                f"BufferCopyLDS({bit_size}) is not available on {arch}: the async "
+                f"global->LDS path there is limited to {max_bits}-bit "
+                f"(`buffer_load_dword ... lds`); the wider dwordx2/x4 forms are CDNA3+. "
+                f"Use BufferCopyLDS{max_bits}b(), or a staged BufferCopy -> LDS store."
+            )
+
+
 def BufferCopyLDS(bit_size):
     """Create a CDNA3 buffer-to-LDS copy atom.
 
@@ -57,12 +86,13 @@ def BufferCopyLDS(bit_size):
     - `soffset` (`i32`), default zero
     - `imm_offset` (`i32`), default zero
     """
+    _check_lds_dma_width(bit_size)
     return CopyOpCDNA3BufferCopyLDSType.get(bit_size)
 
 
-BufferCopyLDS32b = lambda: CopyOpCDNA3BufferCopyLDSType.get(32)
-BufferCopyLDS64b = lambda: CopyOpCDNA3BufferCopyLDSType.get(64)
-BufferCopyLDS128b = lambda: CopyOpCDNA3BufferCopyLDSType.get(128)
+BufferCopyLDS32b = lambda: BufferCopyLDS(32)
+BufferCopyLDS64b = lambda: BufferCopyLDS(64)
+BufferCopyLDS128b = lambda: BufferCopyLDS(128)
 
 
 def BufferAtomic(atomic_op, val_type):
