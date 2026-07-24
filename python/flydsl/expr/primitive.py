@@ -1107,8 +1107,63 @@ def mma_make_fragment(operand_id, tiled_mma, input, *, stages=None):
     return fly.mma_make_fragment(operand_id, tiled_mma, input, stages=stages)
 
 
+def _atom_vals_per_instr(copy_atom):
+    """Elements each lane moves per atom instruction, or ``None`` if unknown.
+
+    A copy atom's per-thread value layout is ``(thr, val):(1,1)``; ``val`` is the
+    element count the instruction assumes is *contiguous* in both operands.
+    """
+    try:
+        tv = copy_atom.type.tv_layout_src
+        if tv.rank != 2:
+            return None
+        return int(tv.shape.at(1).get_static_leaf_int)
+    except Exception:
+        return None
+
+
+def _check_atom_contiguity(copy_atom, tensor, role, n):
+    """Reject a copy whose atom assumes contiguity the operand does not provide.
+
+    A tiled-copy operand is partitioned as ``((atom_v, rest_v), rest...)``, so the
+    stride of ``atom_v`` is the step the instruction takes between the elements it
+    packs into one access. An atom wider than one element is only correct when that
+    step is 1; otherwise the instruction silently reads/writes the wrong neighbours
+    (e.g. a 32-bit atom against an f16 MFMA C fragment whose per-lane values run
+    along M in a row-major output) and the result is scrambled with no diagnostic.
+    """
+    try:
+        shape = tensor.shape.to_py_value()
+        stride = tensor.stride.to_py_value()
+    except Exception:
+        return
+    if not isinstance(shape, tuple) or not shape:
+        return
+    mode0_shape, mode0_stride = shape[0], stride[0]
+    if not isinstance(mode0_shape, tuple) or not isinstance(mode0_stride, tuple):
+        return
+    if not mode0_shape or mode0_shape[0] != n:
+        # Not the ``(atom_v, rest_v)`` shape this check understands.
+        return
+    atom_stride = mode0_stride[0]
+    if isinstance(atom_stride, int) and atom_stride == 1:
+        return
+    known = atom_stride if isinstance(atom_stride, int) else "dynamic"
+    raise ValueError(
+        f"copy atom {copy_atom.type.copy_op} moves {n} elements per lane per instruction, "
+        f"which requires them to be contiguous, but the {role} operand's per-atom stride is "
+        f"{known}. This would silently scramble the data. Use a {copy_atom.type.val_bits}-bit "
+        f"atom (one element per instruction), or partition/transpose the operand so its "
+        f"per-lane values are contiguous. Operand layout: {tensor.layout}"
+    )
+
+
 @dsl_loc_tracing
 def copy(copy_atom, src, dst, *, pred=None, **kwargs):
+    n = _atom_vals_per_instr(copy_atom)
+    if n is not None and n > 1:
+        _check_atom_contiguity(copy_atom, src, "source", n)
+        _check_atom_contiguity(copy_atom, dst, "destination", n)
     return fly.copy(copy_atom.set_value(kwargs), src, dst, pred=pred)
 
 
