@@ -1,23 +1,25 @@
 # gfx90a (CDNA2 / MI250) Test Triage
 
-Snapshot of the full test triage on gfx90a, validating the `dev/gfx90a` bring-up. gfx90a is
+Snapshot of the full test triage on gfx90a, validating the `gfx90a` fork trunk. gfx90a is
 **experimental**, not in the official support matrix (CDNA3+).
 
 **Reproduce:** `source .venv/bin/activate && bash scripts/ci_gfx90a.sh`
 (runs on an MI250 — the remote repo has no gfx90a CI runner). The gate asserts **pass/skip only**:
 zero core dumps, pytest exit 0.
 
-**Last validated:** 2026-07-25, ROCm 7.2.2 / torch 2.10+rocm7.0, MI250 `gfx90a`.
+**Last validated:** 2026-07-25 on **upstream 0.3.0**, ROCm 7.2.2 / torch 2.10+rocm7.0,
+MI250 `gfx90a`.
 
 ## Summary
 
 | Suite | Passed | Skipped | Failed | Crashes |
 |---|---:|---:|---:|---:|
 | examples 01–05 | 5 | 0 | 0 | 0 |
-| `tests/kernels` + `tests/unit` + `tests/system` + `tests/language` (¬large/¬bench/¬multi_gpu) | 1194 | 2293 | 0 | 0 |
-| **total** | **1199** | **2293** | **0** | **0** |
+| `tests/kernels` + `tests/unit` + `tests/system` + `tests/language` (¬large/¬bench/¬multi_gpu) | 1323 | 2009 | 0 | 0 |
+| **total** | **1328** | **2009** | **0** | **0** |
 
-Plus 38/38 `tests/mlir` FileCheck tests.
+Plus 38/38 `tests/mlir` FileCheck tests. (The skip count fell from 2293 as 0.3.0 replaced
+several heavily-parametrized gfx1250/FP8 suites with narrower ones.)
 
 ## Why things skip (categorized — none are silent miscompiles)
 

@@ -16,7 +16,7 @@
 
 ### gfx90a (CDNA2 / MI250) compatibility — experimental
 
-gfx90a is **not** in the official support matrix (CDNA3+), but the `dev/gfx90a` branch enables a
+gfx90a is **not** in the official support matrix (CDNA3+), but the `gfx90a` fork trunk enables a
 safe subset. Every unsupported path fails fast with a clear error or is skipped — none silently
 miscompiles or faults the GPU.
 
