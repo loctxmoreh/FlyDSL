@@ -39,6 +39,39 @@ it two ways: GPU selection uses `rocm-smi` (not torch), and softmax runs a modes
 `ROCDSL_SOFTMAX_SHAPES` so its default ~1 GB shape doesn't trip the quirk. The softmax **kernel**
 itself compiles and runs correctly on gfx90a.
 
+## Memory model: what scopes and orderings mean on gfx90a
+
+`fx.atomic_*` and `fx.fence` take `scope=` and `ordering=`. On CDNA2 they map as follows.
+
+| `scope=` | LLVM sync scope | gfx90a effect |
+|---|---|---|
+| `"device"` / `"agent"` | `agent` | `glc` on the access: bypasses the per-CU vector L1, coherent across all CUs of the GCD |
+| `"workgroup"` / `"block"` | `workgroup` | L1 is already coherent within a CU; no cache bits needed |
+| `"wave"` / `"wavefront"` | `wavefront` | lockstep within a wave |
+| `"thread"` / `"singlethread"` | `singlethread` | no cross-lane guarantee |
+| `"sys"` / `"system"` | *(default)* | **unavailable — raises.** Needs `sc0`/`sc1`, which CDNA2 does not have |
+
+Ordering is not cosmetic; it changes the emitted ISA. At device scope on gfx90a:
+
+- `ordering="acquire"` (or `fx.fence(ordering="acquire")`) emits `s_waitcnt vmcnt(0)`
+  followed by `buffer_wbinvl1_vol`, invalidating the per-CU L1 so subsequent *plain* loads
+  see another workgroup's writes.
+- `ordering="release"` (or `fx.fence(ordering="release")`) emits `s_waitcnt vmcnt(0)`
+  before the store, so the payload is visible before the flag is.
+- `ordering="relaxed"` emits neither.
+
+A producer publishing a tile and then releasing a consumer's counter therefore needs
+either a release-ordered atomic or a `fence(ordering="release")` ahead of a relaxed one;
+the consumer needs the acquire counterpart. `relaxed` on both sides does not reliably
+*reproduce* a stale read at small scale on this chip (a `glc` spin load tends to pull
+fresh lines anyway), so the regression test in `tests/kernels/test_scalar_atomics.py`
+asserts the correct variants never observe a torn payload, and the ISA difference above is
+the evidence that the knob is load-bearing.
+
+Note that `fx.rocdl.s_wait_asynccnt` is a gfx1250 counter and does not exist on gfx90a.
+CDNA2 retires `buffer_load ... lds` through `vmcnt`, so the producer→consumer handoff for
+a global→LDS copy waits with `fx.rocdl.s_waitcnt`.
+
 ## Persistent kernels: keep the claim and the loop-exit flag out of divergent branches
 
 A persistent grid (workgroups looping on a shared cursor until the work runs out) can be
