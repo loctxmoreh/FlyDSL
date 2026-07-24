@@ -453,12 +453,21 @@ def _collect_class_member_dependency_sources(
     return sources
 
 
+_CLOSURE_VALUE_TYPES = (int, float, bool, str, bytes, type(None), tuple, list, set, frozenset, dict)
+
+
 def _collect_closure_scalar_vals(func, visited_ids: Optional[Set[int]] = None) -> List[str]:
-    """Recursively collect scalar closure values from func and all callable deps in its closure.
+    """Recursively collect closure *values* from func and all callable deps in its closure.
 
     This ensures that compile-time parameters captured by nested @kernel functions
     (e.g. tile_m, tile_n, waves_per_eu inside a KernelFunction._func) are included
     in the cache key even when the outer @jit launcher does not reference them directly.
+
+    Builtin containers are folded by content via :func:`_snapshot_global_value`, so a
+    kernel factory closing over a plain ``list``/``dict`` of shapes gets a distinct
+    cache entry per content instead of aliasing onto the first one compiled. Opaque
+    (non-callable, non-container) captures are still skipped -- pass anything whose
+    *contents* steer tracing as a ``Constexpr`` parameter, not a captured object.
     """
     if visited_ids is None:
         visited_ids = set()
@@ -475,8 +484,8 @@ def _collect_closure_scalar_vals(func, visited_ids: Optional[Set[int]] = None) -
             val = cell.cell_contents
         except ValueError:
             continue
-        if isinstance(val, (int, float, bool, str, type(None), tuple)):
-            vals.append(f"{name}={val!r}")
+        if isinstance(val, _CLOSURE_VALUE_TYPES):
+            vals.append(f"{name}={_snapshot_global_value(val, stable=True)!r}")
         else:
             # Recurse into callable deps (KernelFunction, JitFunction, plain functions)
             underlying = _get_underlying_func(val)

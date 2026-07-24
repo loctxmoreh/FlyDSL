@@ -400,3 +400,49 @@ def test_key_computation_leaves_no_in_progress_leak(tmp_path, monkeypatch):
 
     _manager_key(mod.solo, reset=True)
     assert jit_function._keys_in_progress() == set()
+
+
+def test_closured_container_gives_each_kernel_its_own_cache_entry():
+    """A kernel factory closing over a plain list must not alias in the cache.
+
+    Every kernel a factory produces shares one qualname, so the closured value is
+    the only thing distinguishing them. Folding only scalars and tuples (the old
+    behaviour) meant a list/dict/set that steers tracing was invisible: the second
+    and later chains reused the first chain's compiled artifact and silently
+    returned its result.
+    """
+
+    def build(chain):
+        @flyc.jit
+        def fused(A: fx.Tensor):
+            _ = len(chain)
+            return A
+
+        return fused
+
+    keys = [_manager_key(build([0] * n)) for n in (1, 2, 3)]
+    assert len(set(keys)) == 3, f"closured list contents must reach the cache key: {keys}"
+
+    # Same content -> same key, so the fix does not defeat legitimate reuse.
+    assert _manager_key(build([0, 0])) == keys[1]
+
+
+@pytest.mark.parametrize(
+    "a, b",
+    [
+        ([1, 2], [1, 3]),
+        ({"m": 64}, {"m": 32}),
+        ({1, 2}, {1, 2, 3}),
+        ([[1], [2]], [[1], [3]]),
+    ],
+)
+def test_closured_container_kinds_are_folded_by_content(a, b):
+    def build(cfg):
+        @flyc.jit
+        def k(A: fx.Tensor):
+            _ = cfg
+            return A
+
+        return k
+
+    assert _manager_key(build(a)) != _manager_key(build(b))
