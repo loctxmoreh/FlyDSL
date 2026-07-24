@@ -1051,6 +1051,7 @@ def atom_set_value(atom, field, value):
 
 @dsl_loc_tracing
 def copy_atom_call(copy_atom, src, dst, *, pred=None):
+    _check_copy_atom_operands(copy_atom, src, dst)
     return fly.copy_atom_call(copy_atom, src, dst, pred=pred)
 
 
@@ -1107,14 +1108,15 @@ def mma_make_fragment(operand_id, tiled_mma, input, *, stages=None):
     return fly.mma_make_fragment(operand_id, tiled_mma, input, stages=stages)
 
 
-def _atom_vals_per_instr(copy_atom):
+def _atom_vals_per_instr(copy_atom, side):
     """Elements each lane moves per atom instruction, or ``None`` if unknown.
 
     A copy atom's per-thread value layout is ``(thr, val):(1,1)``; ``val`` is the
-    element count the instruction assumes is *contiguous* in both operands.
+    element count the instruction assumes is *contiguous* on that ``side``
+    (``"src"`` or ``"dst"``).
     """
     try:
-        tv = copy_atom.type.tv_layout_src
+        tv = getattr(copy_atom.type, f"tv_layout_{side}")
         if tv.rank != 2:
             return None
         return int(tv.shape.at(1).get_static_leaf_int)
@@ -1158,12 +1160,17 @@ def _check_atom_contiguity(copy_atom, tensor, role, n):
     )
 
 
+def _check_copy_atom_operands(copy_atom, src, dst):
+    """Shared by ``copy`` and ``copy_atom_call``, the two ways to issue an atom."""
+    for operand, side, role in ((src, "src", "source"), (dst, "dst", "destination")):
+        n = _atom_vals_per_instr(copy_atom, side)
+        if n is not None and n > 1:
+            _check_atom_contiguity(copy_atom, operand, role, n)
+
+
 @dsl_loc_tracing
 def copy(copy_atom, src, dst, *, pred=None, **kwargs):
-    n = _atom_vals_per_instr(copy_atom)
-    if n is not None and n > 1:
-        _check_atom_contiguity(copy_atom, src, "source", n)
-        _check_atom_contiguity(copy_atom, dst, "destination", n)
+    _check_copy_atom_operands(copy_atom, src, dst)
     return fly.copy(copy_atom.set_value(kwargs), src, dst, pred=pred)
 
 
