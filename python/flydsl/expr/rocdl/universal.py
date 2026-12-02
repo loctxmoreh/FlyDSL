@@ -47,14 +47,16 @@ def s_waitcnt(bitfield=None, *, vmcnt=None, lgkmcnt=None, expcnt=None):
     from . import cdna3, rdna3, rdna4
 
     arch = get_rocm_arch()
-    if arch.startswith(("gfx942", "gfx950")):
+    # NOTE: gfx90a / gfx908 (CDNA2 / CDNA1) use the same gfx9 s_waitcnt encoding as CDNA3
+    # (vmcnt split across [3:0] and [15:14], expcnt [6:4], lgkmcnt [11:8]).
+    if arch.startswith(("gfx90a", "gfx908", "gfx942", "gfx950")):
         return cdna3.s_waitcnt(vmcnt=vmcnt, lgkmcnt=lgkmcnt, expcnt=expcnt)
     if arch.startswith("gfx11"):
         return rdna3.s_waitcnt(vmcnt=vmcnt, lgkmcnt=lgkmcnt, expcnt=expcnt)
     if arch.startswith("gfx120"):
         return rdna4.s_waitcnt(vmcnt=vmcnt, lgkmcnt=lgkmcnt, expcnt=expcnt)
     raise ValueError(
-        f"s_waitcnt is not supported on target arch {arch!r}; supported: gfx942 (CDNA3), gfx950 (CDNA4), gfx11xx (RDNA3 / RDNA3.5), and gfx120x (RDNA4). "
+        f"s_waitcnt is not supported on target arch {arch!r}; supported: gfx90a / gfx908 (CDNA2 / CDNA1), gfx942 (CDNA3), gfx950 (CDNA4), gfx11xx (RDNA3 / RDNA3.5), and gfx120x (RDNA4). "
     )
 
 
