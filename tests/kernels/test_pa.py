@@ -131,6 +131,11 @@ BATCH_SIZE_OPTIONS = [3, 81]
 SLIDING_WINDOW_OPTIONS = [0]
 
 _ARCH = get_rocm_arch()
+if not (_ARCH == "gfx942" or _ARCH.startswith("gfx95")):
+    # NOTE: the paged-attention decode kernels use FP8 / K=32 MFMA and fnuz/e4m3 KV caches, which
+    # exist only on gfx942 / gfx95*. On earlier CDNA (gfx90a / gfx908) several of these tests
+    # abort the process inside the AMDGPU backend, so skip the module rather than fail the run.
+    pytest.skip(f"paged-attention decode requires gfx942 or gfx95*, got {_ARCH}", allow_module_level=True)
 _requires_tile_pa = pytest.mark.skipif(
     not (_ARCH == "gfx942" or _ARCH.startswith("gfx95")),
     reason=f"tile PA decode requires gfx942 or gfx95*, got {_ARCH}",
