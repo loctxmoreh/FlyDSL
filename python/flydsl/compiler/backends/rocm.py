@@ -347,7 +347,7 @@ class RocmBackend(BaseBackend):
             "fly-convert-atom-call-to-ssa-form",
             "fly-promote-regmem-to-vectorssa",
             *ktrace_fragments,
-            f"convert-fly-to-rocdl{{chip={chip}}}",
+            f"convert-fly-to-rocdl{{chip={chipset}}}",
             "canonicalize",
             f"gpu.module(convert-scf-to-cf,cse,"
             f"convert-rocdl-math-ops,"

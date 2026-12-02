@@ -7,7 +7,7 @@
 
 import pytest
 
-from flydsl._mlir.dialects import arith, func, scf
+from flydsl._mlir.dialects import arith, func
 from flydsl._mlir.ir import Context, FunctionType, InsertionPoint, IntegerType, Location, Module
 from flydsl.compiler.ast_rewriter import InsertEmptyYieldForSCFFor
 from flydsl.expr.numeric import Int32
