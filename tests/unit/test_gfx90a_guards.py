@@ -72,7 +72,7 @@ def test_default_f8_type_allows_fp8_archs(monkeypatch, arch):
 
 @pytest.mark.l0_backend_agnostic
 def test_smem_capacity_gfx90a():
-    from flydsl.utils.smem_allocator import SMEM_CAPACITY_MAP, check_smem_capacity
+    from flydsl.runtime.device import SMEM_CAPACITY_MAP, check_smem_capacity
 
     # gfx90a (CDNA2 / MI250) has 64KB LDS per CU.
     assert SMEM_CAPACITY_MAP.get("gfx90a") == 65536
