@@ -1,15 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # Copyright (c) 2025 FlyDSL Project Contributors
 
-"""RMSNorm backward kernel builders (plain + fused-add / prenorm).
-
-Split out of ``rmsnorm_kernel.py`` so the training-only backward path lives in
-its own module (per review on #800). Device-side helpers and constants are
-shared via ``rmsnorm_common.py``; the forward builders and the autograd glue
-that ties forward+backward together stay in ``rmsnorm_kernel.py``.
-"""
-
-import math
+"""RMSNorm backward kernel builders for plain and fused-add variants."""
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
@@ -20,13 +12,10 @@ from kernels.common.kernels_common import atomic_add, dtype_to_elem_type
 from kernels.norm.rmsnorm_common import (
     BLOCK_THREADS,
     VEC_WIDTH,
-    WARP_SIZE,
-    load_scalar,
     load_vec,
     load_weight_vec,
     make_single_reduction_storage,
     resolve_rmsnorm_weight_dtype,
-    store_scalar,
     store_vec,
     to_elem_vec,
     weight_vec_width,
@@ -48,23 +37,16 @@ def is_rmsnorm_bwd_two_stage_vec_config(N: int, dtype_str: str) -> bool:
 
 
 def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | None = None):
-    """Fused RMSNorm backward: grid=(M,), one block per row.
+    """RMSNorm backward atomic fallback: one block per row.
 
     Pass 1: c1 = mean_N(x_hat * wdy), x_hat = x*rstd, wdy = dy*gamma.
     Pass 2: dx = (wdy - x_hat*c1) * rstd  -> DX (elem dtype);
             dw_elem = dy * x_hat (fp32)   -> atomicAdd into DWeight[idx] (fp32).
     eps is baked into Rstd by the forward, so it is not needed here.
-
-    Perf follow-ups (deferred; correctness-complete as-is): this is the generic
-    scalar path only — a vectorized fast path (mirroring the forward) and caching
-    x/dy/gamma between pass 1 and pass 2 (the forward caches `in_local`) would cut
-    global traffic. Left out of PR 1 to keep the first backward reviewable.
     """
     weight_dtype_str = resolve_rmsnorm_weight_dtype(dtype_str, weight_dtype_str)
-    RED_SLOTS = max(1, (BLOCK_THREADS + WARP_SIZE - 1) // WARP_SIZE)
-    elem_bits = 32 if dtype_str == "f32" else 16
-    weight_elem_bits = 32 if weight_dtype_str == "f32" else 16
-    SharedStorage = make_single_reduction_storage(RED_SLOTS)
+    BlockReduce = fx.coop.BlockReduce[fx.Float32, BLOCK_THREADS]
+    SharedStorage = BlockReduce.SharedStorage
 
     @flyc.kernel
     def rmsnorm_bwd_kernel(
@@ -79,41 +61,15 @@ def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | Non
         tid = fx.thread_idx.x
 
         elem_dtype = dtype_to_elem_type(dtype_str)
-        weight_elem_dtype = dtype_to_elem_type(weight_dtype_str)
         fm_fast = arith.FastMathFlags.fast
         n_float = float(N)
         c_zero_f = fx.Float32(0.0)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        s_red = lds.s_red.view(fx.make_layout(RED_SLOTS, 1))
-
-        def wave_reduce_add(x):
-            w = x
-            for _sh_exp in range_constexpr(int(math.log2(WARP_SIZE))):
-                off = WARP_SIZE // (2 << _sh_exp)
-                peer = w.shuffle_xor(off, WARP_SIZE)
-                w = w.addf(peer, fastmath=fm_fast)
-            return w
 
         def block_reduce_add(val):
-            if const_expr(RED_SLOTS == 1):
-                return wave_reduce_add(val)
-            lane = tid % WARP_SIZE
-            wave = tid // WARP_SIZE
-            w = wave_reduce_add(val)
-            if lane == 0:
-                fx.memref_store(w, s_red, wave)
-            gpu.barrier()
-            if wave == 0:
-                in_range = lane < RED_SLOTS
-                lane_safe = in_range.select(lane, 0)
-                v = fx.memref_load(s_red, lane_safe)
-                ww = in_range.select(v, c_zero_f)
-                ww = wave_reduce_add(ww)
-                if lane == 0:
-                    fx.memref_store(ww, s_red, 0)
-            gpu.barrier()
-            return fx.memref_load(s_red, 0)
+            with fx.fastmath(fm_fast):
+                return BlockReduce(val, fx.ReductionOp.ADD, storage=lds)
 
         Input_buf = fx.rocdl.make_buffer_tensor(Input)
         Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
@@ -125,23 +81,7 @@ def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | Non
         row_dy = fx.slice(DY_buf, (bid, None))
         row_dx = fx.slice(DX_buf, (bid, None))
 
-        copy_atom_s = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if elem_bits <= 16 else fx.rocdl.BufferCopy32b(),
-            elem_bits,
-        )
-        gamma_copy_atom_s = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if weight_elem_bits <= 16 else fx.rocdl.BufferCopy32b(),
-            weight_elem_bits,
-        )
-        copy_atom_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
-
-        row_div = fx.logical_divide(row_in, fx.make_layout(1, 1))
-        dy_div = fx.logical_divide(row_dy, fx.make_layout(1, 1))
-        gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(1, 1))
-        dx_div = fx.logical_divide(row_dx, fx.make_layout(1, 1))
-        rstd_div = fx.logical_divide(Rstd_buf, fx.make_layout(1, 1))
-
-        rstd = load_scalar(copy_atom_f32, fx.Float32, rstd_div, bid)
+        rstd = Rstd_buf[bid]
 
         # Pass 1: c1 = mean( x_hat * wdy ) = mean( (x*rstd) * (dy*gamma) )
         thread_acc = c_zero_f
@@ -149,9 +89,9 @@ def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | Non
             idx = tid + base
             is_valid = idx < N
             idx_safe = is_valid.select(idx, 0)
-            x_e = load_scalar(copy_atom_s, elem_dtype, row_div, idx_safe)
-            dy_e = load_scalar(copy_atom_s, elem_dtype, dy_div, idx_safe)
-            g_e = load_scalar(gamma_copy_atom_s, weight_elem_dtype, gamma_div, idx_safe)
+            x_e = row_in[idx_safe]
+            dy_e = row_dy[idx_safe]
+            g_e = Gamma_buf[idx_safe]
             x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
             dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
             g = g_e if weight_dtype_str == "f32" else g_e.to(fx.Float32)
@@ -167,9 +107,9 @@ def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | Non
         for base in range_constexpr(0, N, BLOCK_THREADS):
             idx = tid + base
             if idx < N:
-                x_e = load_scalar(copy_atom_s, elem_dtype, row_div, idx)
-                dy_e = load_scalar(copy_atom_s, elem_dtype, dy_div, idx)
-                g_e = load_scalar(gamma_copy_atom_s, weight_elem_dtype, gamma_div, idx)
+                x_e = row_in[idx]
+                dy_e = row_dy[idx]
+                g_e = Gamma_buf[idx]
                 x = x_e if dtype_str == "f32" else x_e.to(fx.Float32)
                 dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
                 g = g_e if weight_dtype_str == "f32" else g_e.to(fx.Float32)
@@ -177,7 +117,7 @@ def build_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str: str | Non
                 wdy = dy * g
                 dx = (wdy - x_hat * c1) * rstd
                 dx_e = dx if dtype_str == "f32" else dx.to(elem_dtype)
-                store_scalar(copy_atom_s, elem_dtype, elem_dtype, dx_div, idx, dx_e)
+                row_dx[idx] = dx_e
 
                 dw = dy * x_hat
                 atomic_add(DWeight, idx, dw, dtype_bytes=4)
@@ -214,18 +154,13 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
 
     eps is baked into Rstd by the forward, so it is not needed here.
 
-    DResidualOut is ALWAYS a real tensor: the python wrapper passes a zero
+    DResidualOut is always a real tensor: the Python wrapper passes a zero
     tensor when the caller has no downstream residual grad (pure-norm case).
     This keeps the kernel branch-free wrt None.
-
-    Perf follow-ups (deferred; correctness-complete): generic scalar path only —
-    a vectorized fast path + caching between passes would cut global traffic.
     """
     weight_dtype_str = resolve_rmsnorm_weight_dtype(dtype_str, weight_dtype_str)
-    RED_SLOTS = max(1, (BLOCK_THREADS + WARP_SIZE - 1) // WARP_SIZE)
-    elem_bits = 32 if dtype_str == "f32" else 16
-    weight_elem_bits = 32 if weight_dtype_str == "f32" else 16
-    SharedStorage = make_single_reduction_storage(RED_SLOTS)
+    BlockReduce = fx.coop.BlockReduce[fx.Float32, BLOCK_THREADS]
+    SharedStorage = BlockReduce.SharedStorage
 
     @flyc.kernel
     def fused_add_rmsnorm_bwd_kernel(
@@ -241,41 +176,15 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
         tid = fx.thread_idx.x
 
         elem_dtype = dtype_to_elem_type(dtype_str)
-        weight_elem_dtype = dtype_to_elem_type(weight_dtype_str)
         fm_fast = arith.FastMathFlags.fast
         n_float = float(N)
         c_zero_f = fx.Float32(0.0)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        s_red = lds.s_red.view(fx.make_layout(RED_SLOTS, 1))
-
-        def wave_reduce_add(x):
-            w = x
-            for _sh_exp in range_constexpr(int(math.log2(WARP_SIZE))):
-                off = WARP_SIZE // (2 << _sh_exp)
-                peer = w.shuffle_xor(off, WARP_SIZE)
-                w = w.addf(peer, fastmath=fm_fast)
-            return w
 
         def block_reduce_add(val):
-            if const_expr(RED_SLOTS == 1):
-                return wave_reduce_add(val)
-            lane = tid % WARP_SIZE
-            wave = tid // WARP_SIZE
-            w = wave_reduce_add(val)
-            if lane == 0:
-                fx.memref_store(w, s_red, wave)
-            gpu.barrier()
-            if wave == 0:
-                in_range = lane < RED_SLOTS
-                lane_safe = in_range.select(lane, 0)
-                v = fx.memref_load(s_red, lane_safe)
-                ww = in_range.select(v, c_zero_f)
-                ww = wave_reduce_add(ww)
-                if lane == 0:
-                    fx.memref_store(ww, s_red, 0)
-            gpu.barrier()
-            return fx.memref_load(s_red, 0)
+            with fx.fastmath(fm_fast):
+                return BlockReduce(val, fx.ReductionOp.ADD, storage=lds)
 
         Added_buf = fx.rocdl.make_buffer_tensor(Added)
         Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
@@ -289,24 +198,7 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
         row_dres_out = fx.slice(DResidualOut_buf, (bid, None))
         row_dx = fx.slice(DX_buf, (bid, None))
 
-        copy_atom_s = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if elem_bits <= 16 else fx.rocdl.BufferCopy32b(),
-            elem_bits,
-        )
-        gamma_copy_atom_s = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if weight_elem_bits <= 16 else fx.rocdl.BufferCopy32b(),
-            weight_elem_bits,
-        )
-        copy_atom_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
-
-        added_div = fx.logical_divide(row_added, fx.make_layout(1, 1))
-        dy_div = fx.logical_divide(row_dy, fx.make_layout(1, 1))
-        dres_out_div = fx.logical_divide(row_dres_out, fx.make_layout(1, 1))
-        gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(1, 1))
-        dx_div = fx.logical_divide(row_dx, fx.make_layout(1, 1))
-        rstd_div = fx.logical_divide(Rstd_buf, fx.make_layout(1, 1))
-
-        rstd = load_scalar(copy_atom_f32, fx.Float32, rstd_div, bid)
+        rstd = Rstd_buf[bid]
 
         # Pass 1: c1 = mean( a_hat * wdy ) = mean( (added*rstd) * (dy*gamma) )
         thread_acc = c_zero_f
@@ -314,9 +206,9 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
             idx = tid + base
             is_valid = idx < N
             idx_safe = is_valid.select(idx, 0)
-            a_e = load_scalar(copy_atom_s, elem_dtype, added_div, idx_safe)
-            dy_e = load_scalar(copy_atom_s, elem_dtype, dy_div, idx_safe)
-            g_e = load_scalar(gamma_copy_atom_s, weight_elem_dtype, gamma_div, idx_safe)
+            a_e = row_added[idx_safe]
+            dy_e = row_dy[idx_safe]
+            g_e = Gamma_buf[idx_safe]
             a = a_e if dtype_str == "f32" else a_e.to(fx.Float32)
             dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
             g = g_e if weight_dtype_str == "f32" else g_e.to(fx.Float32)
@@ -334,10 +226,10 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
         for base in range_constexpr(0, N, BLOCK_THREADS):
             idx = tid + base
             if idx < N:
-                a_e = load_scalar(copy_atom_s, elem_dtype, added_div, idx)
-                dy_e = load_scalar(copy_atom_s, elem_dtype, dy_div, idx)
-                g_e = load_scalar(gamma_copy_atom_s, weight_elem_dtype, gamma_div, idx)
-                dres_out_e = load_scalar(copy_atom_s, elem_dtype, dres_out_div, idx)
+                a_e = row_added[idx]
+                dy_e = row_dy[idx]
+                g_e = Gamma_buf[idx]
+                dres_out_e = row_dres_out[idx]
                 a = a_e if dtype_str == "f32" else a_e.to(fx.Float32)
                 dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
                 g = g_e if weight_dtype_str == "f32" else g_e.to(fx.Float32)
@@ -347,7 +239,7 @@ def build_fused_add_rmsnorm_bwd_module(N: int, dtype_str: str, weight_dtype_str:
                 d_added = (wdy - a_hat * c1) * rstd
                 total = d_added + dres_out
                 total_e = total if dtype_str == "f32" else total.to(elem_dtype)
-                store_scalar(copy_atom_s, elem_dtype, elem_dtype, dx_div, idx, total_e)
+                row_dx[idx] = total_e
 
                 dw = dy * a_hat
                 atomic_add(DWeight, idx, dw, dtype_bytes=4)
@@ -396,7 +288,6 @@ def _build_rmsnorm_bwd_two_stage_module(
         raise ValueError(f"num_programs must be positive, got {num_programs}")
 
     weight_dtype_str = resolve_rmsnorm_weight_dtype(dtype_str, weight_dtype_str)
-    RED_SLOTS = max(1, (TWO_STAGE_PARTIAL_THREADS + WARP_SIZE - 1) // WARP_SIZE)
     elem_bits = 32 if dtype_str == "f32" else 16
     weight_elem_bits = 32 if weight_dtype_str == "f32" else 16
     USE_VEC = is_rmsnorm_bwd_two_stage_vec_config(N, dtype_str)
@@ -407,7 +298,8 @@ def _build_rmsnorm_bwd_two_stage_module(
     PARTIAL_ACC_SIZE = NUM_IO_ITERS * IO_WIDTH
     arch = get_rocm_arch() if USE_VEC else ""
     USE_HW_CVT_PK_BF16_F32 = (arch == "gfx950") or str(arch).startswith("gfx95")
-    SharedStorage = make_single_reduction_storage(RED_SLOTS)
+    BlockReduce = fx.coop.BlockReduce[fx.Float32, TWO_STAGE_PARTIAL_THREADS]
+    SharedStorage = BlockReduce.SharedStorage
     DWeightReduceStorage = make_single_reduction_storage(DWEIGHT_REDUCE_THREADS)
 
     @flyc.kernel(known_block_size=[TWO_STAGE_PARTIAL_THREADS, 1, 1])
@@ -431,35 +323,10 @@ def _build_rmsnorm_bwd_two_stage_module(
         c_zero_f = fx.Float32(0.0)
 
         lds = fx.SharedAllocator().allocate(SharedStorage).peek()
-        s_red = lds.s_red.view(fx.make_layout(RED_SLOTS, 1))
-
-        def wave_reduce_add(x):
-            w = x
-            for _sh_exp in range_constexpr(int(math.log2(WARP_SIZE))):
-                off = WARP_SIZE // (2 << _sh_exp)
-                peer = w.shuffle_xor(off, WARP_SIZE)
-                w = w.addf(peer, fastmath=fm_fast)
-            return w
 
         def block_reduce_add(val):
-            if const_expr(RED_SLOTS == 1):
-                return wave_reduce_add(val)
-            lane = tid % WARP_SIZE
-            wave = tid // WARP_SIZE
-            w = wave_reduce_add(val)
-            if lane == 0:
-                fx.memref_store(w, s_red, wave)
-            gpu.barrier()
-            if wave == 0:
-                in_range = lane < RED_SLOTS
-                lane_safe = in_range.select(lane, 0)
-                v = fx.memref_load(s_red, lane_safe)
-                ww = in_range.select(v, c_zero_f)
-                ww = wave_reduce_add(ww)
-                if lane == 0:
-                    fx.memref_store(ww, s_red, 0)
-            gpu.barrier()
-            return fx.memref_load(s_red, 0)
+            with fx.fastmath(fm_fast):
+                return BlockReduce(val, fx.ReductionOp.ADD, storage=lds)
 
         Source_buf = fx.rocdl.make_buffer_tensor(Source)
         Gamma_buf = fx.rocdl.make_buffer_tensor(Gamma)
@@ -468,9 +335,6 @@ def _build_rmsnorm_bwd_two_stage_module(
         Rstd_buf = fx.rocdl.make_buffer_tensor(Rstd)
         DX_buf = fx.rocdl.make_buffer_tensor(DX)
         DWeightPartial_buf = fx.rocdl.make_buffer_tensor(DWeightPartial)
-
-        rstd_div = fx.logical_divide(Rstd_buf, fx.make_layout(1, 1))
-        partial_div = fx.logical_divide(DWeightPartial_buf, fx.make_layout(1, 1))
 
         copy_atom_io = fx.make_copy_atom(
             (
@@ -488,7 +352,6 @@ def _build_rmsnorm_bwd_two_stage_module(
             ),
             weight_elem_bits,
         )
-        copy_atom_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
 
         gamma_div = fx.logical_divide(Gamma_buf, fx.make_layout(WEIGHT_IO_WIDTH, 1))
         gamma_local = []
@@ -507,8 +370,8 @@ def _build_rmsnorm_bwd_two_stage_module(
                     )
                 )
 
-        dweight_partial = fx.Vector.filled(PARTIAL_ACC_SIZE, 0.0, fx.Float32)
-        for row in range(fx.Int32(bid), MIn, num_programs):
+        dweight_partial = fx.full(PARTIAL_ACC_SIZE, 0.0, fx.Float32)
+        for row in range(bid, MIn, num_programs):
             row_source = fx.slice(Source_buf, (row, None))
             row_dy = fx.slice(DY_buf, (row, None))
             row_dx = fx.slice(DX_buf, (row, None))
@@ -521,7 +384,7 @@ def _build_rmsnorm_bwd_two_stage_module(
             if const_expr(fused_add):
                 dres_out_div = fx.logical_divide(row_dres_out, fx.make_layout(IO_WIDTH, 1))
 
-            rstd = load_scalar(copy_atom_f32, fx.Float32, rstd_div, row)
+            rstd = Rstd_buf[row]
             thread_acc = c_zero_f
             source_local = []
             dy_local = []
@@ -536,9 +399,9 @@ def _build_rmsnorm_bwd_two_stage_module(
                     dy_local.append(dy_e)
                     gamma_e = gamma_local[tile_i]
                 else:
-                    source_e = load_scalar(copy_atom_io, elem_dtype, source_div, io_idx_safe)
-                    dy_e = load_scalar(copy_atom_io, elem_dtype, dy_div, io_idx_safe)
-                    gamma_e = load_scalar(gamma_copy_atom, weight_elem_dtype, gamma_div, io_idx_safe)
+                    source_e = row_source[io_idx_safe]
+                    dy_e = row_dy[io_idx_safe]
+                    gamma_e = Gamma_buf[io_idx_safe]
 
                 source = source_e if dtype_str == "f32" else source_e.to(fx.Float32)
                 dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
@@ -563,9 +426,9 @@ def _build_rmsnorm_bwd_two_stage_module(
                     dy_e = dy_local[tile_i]
                     gamma_e = gamma_local[tile_i]
                 else:
-                    source_e = load_scalar(copy_atom_io, elem_dtype, source_div, io_idx_safe)
-                    dy_e = load_scalar(copy_atom_io, elem_dtype, dy_div, io_idx_safe)
-                    gamma_e = load_scalar(gamma_copy_atom, weight_elem_dtype, gamma_div, io_idx_safe)
+                    source_e = row_source[io_idx_safe]
+                    dy_e = row_dy[io_idx_safe]
+                    gamma_e = Gamma_buf[io_idx_safe]
 
                 source = source_e if dtype_str == "f32" else source_e.to(fx.Float32)
                 dy = dy_e if dtype_str == "f32" else dy_e.to(fx.Float32)
@@ -578,7 +441,7 @@ def _build_rmsnorm_bwd_two_stage_module(
                     if const_expr(USE_VEC):
                         dres = load_vec(copy_atom_io, IO_WIDTH, elem_dtype, dres_out_div, io_idx_safe).to(fx.Float32)
                     else:
-                        dres_e = load_scalar(copy_atom_io, elem_dtype, dres_out_div, io_idx_safe)
+                        dres_e = row_dres_out[io_idx_safe]
                         dres = dres_e if dtype_str == "f32" else dres_e.to(fx.Float32)
                     dx = dx + dres
 
@@ -588,7 +451,7 @@ def _build_rmsnorm_bwd_two_stage_module(
                         store_vec(copy_atom_io, IO_WIDTH, elem_dtype, dx_e, dx_div, io_idx)
                     else:
                         dx_e = dx if dtype_str == "f32" else dx.to(elem_dtype)
-                        store_scalar(copy_atom_io, elem_dtype, elem_dtype, dx_div, io_idx, dx_e)
+                        row_dx[io_idx] = dx_e
 
                 dw = dy * source_hat
                 if const_expr(USE_VEC):
@@ -607,14 +470,7 @@ def _build_rmsnorm_bwd_two_stage_module(
                     idx = io_idx * IO_WIDTH + lane
                     partial_idx = bid * N + idx
                     partial_value = dweight_partial[tile_i * IO_WIDTH + lane]
-                    store_scalar(
-                        copy_atom_f32,
-                        fx.Float32,
-                        fx.Float32,
-                        partial_div,
-                        partial_idx,
-                        partial_value,
-                    )
+                    DWeightPartial_buf[partial_idx] = partial_value
 
     @flyc.kernel
     def rmsnorm_bwd_dweight_reduce_kernel(
@@ -632,42 +488,29 @@ def _build_rmsnorm_bwd_two_stage_module(
         weight_elem_dtype = dtype_to_elem_type(weight_dtype_str)
         DWeightPartial_buf = fx.rocdl.make_buffer_tensor(DWeightPartial)
         DWeight_buf = fx.rocdl.make_buffer_tensor(DWeight)
-        partial_div = fx.logical_divide(DWeightPartial_buf, fx.make_layout(1, 1))
-        dweight_div = fx.logical_divide(DWeight_buf, fx.make_layout(1, 1))
-        copy_atom_f32 = fx.make_copy_atom(fx.rocdl.BufferCopy32b(), 32)
-        weight_copy_atom_s = fx.make_copy_atom(
-            fx.rocdl.BufferCopy16b() if weight_elem_bits <= 16 else fx.rocdl.BufferCopy32b(),
-            weight_elem_bits,
-        )
 
         lds = fx.SharedAllocator().allocate(DWeightReduceStorage).peek()
         s_partial = lds.s_red.view(fx.make_layout(DWEIGHT_REDUCE_THREADS, 1))
 
-        acc = fx.Float32(0.0)
+        c_zero_f = fx.Float32(0.0)
+        acc = c_zero_f
         for partial_base in range(0, num_programs, DWEIGHT_REDUCE_ROW_LANES):
             partial_row = partial_base + partial_lane
             partial_valid = partial_row < num_programs
             partial_row_safe = partial_valid.select(partial_row, 0)
             partial_idx = partial_row_safe * N + col_safe
-            value = load_scalar(copy_atom_f32, fx.Float32, partial_div, partial_idx)
-            acc = acc + partial_valid.select(value, fx.Float32(0.0))
+            value = DWeightPartial_buf[partial_idx]
+            acc = acc + partial_valid.select(value, c_zero_f)
         fx.memref_store(acc, s_partial, tid)
         gpu.barrier()
 
         if partial_lane == 0:
             if col < N:
-                total = fx.Float32(0.0)
+                total = c_zero_f
                 for lane in range_constexpr(DWEIGHT_REDUCE_ROW_LANES):
                     total = total + fx.memref_load(s_partial, lane * DWEIGHT_REDUCE_COLS + col_lane)
                 out = total if weight_dtype_str == "f32" else total.to(weight_elem_dtype)
-                store_scalar(
-                    weight_copy_atom_s,
-                    weight_elem_dtype,
-                    weight_elem_dtype,
-                    dweight_div,
-                    col,
-                    out,
-                )
+                DWeight_buf[col] = out
 
     reduce_grid = (N + DWEIGHT_REDUCE_COLS - 1) // DWEIGHT_REDUCE_COLS
 

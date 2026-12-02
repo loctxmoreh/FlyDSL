@@ -34,13 +34,6 @@ namespace mlir::fly_rocdl {
 
 bool MmaOpCDNA3_MFMAType::isStatic() const { return true; }
 
-Value MmaOpCDNA3_MFMAType::rebuildStaticValue(OpBuilder &builder, Location loc,
-                                              Value currentValue) const {
-  if (currentValue && isa<MakeMmaAtomOp>(currentValue.getDefiningOp()))
-    return nullptr;
-  return MakeMmaAtomOp::create(builder, loc, MmaAtomType::get(*this));
-}
-
 Attribute MmaOpCDNA3_MFMAType::getThrLayout() const { return FxLayout(FxC(64), FxC(1)); }
 
 Attribute MmaOpCDNA3_MFMAType::getShapeMNK() const {
@@ -92,21 +85,26 @@ LogicalResult MmaOpCDNA3_MFMAType::verify(function_ref<InFlightDiagnostic()> emi
   if (!elemTyAcc.isF32())
     return emitError() << "elemTyAcc must be f32, got " << elemTyAcc;
 
+  // FP8 / BF8 in either format: gfx942 reads the FNUZ ones, gfx950 the OCP ones.
   auto isValidElemType = [](Type ty) {
-    return ty.isF16() || ty.isBF16() || ty.isF32() || isa<Float8E4M3FNUZType>(ty) ||
-           isa<Float8E5M2FNUZType>(ty) || isa<Float8E4M3FNType>(ty);
+    return ty.isF16() || ty.isBF16() || ty.isF32() ||
+           isa<Float8E4M3FNUZType, Float8E5M2FNUZType, Float8E4M3FNType, Float8E5M2Type>(ty);
   };
   if (!isValidElemType(elemTyA)) {
-    return emitError() << "elemTyA must be f16, bf16, f32, f8E4M3FNUZ, f8E5M2FNUZ, got " << elemTyA;
+    return emitError()
+           << "elemTyA must be f16, bf16, f32, f8E4M3FNUZ, f8E5M2FNUZ, f8E4M3FN, f8E5M2, got "
+           << elemTyA;
   }
   if (!isValidElemType(elemTyB)) {
-    return emitError() << "elemTyB must be f16, bf16, f32, f8E4M3FNUZ, f8E5M2FNUZ, got " << elemTyB;
+    return emitError()
+           << "elemTyB must be f16, bf16, f32, f8E4M3FNUZ, f8E5M2FNUZ, f8E4M3FN, f8E5M2, got "
+           << elemTyB;
   }
   return success();
 }
 
-static bool isFP8(Type ty) { return isa<Float8E4M3FNUZType>(ty) || isa<Float8E4M3FNType>(ty); }
-static bool isBF8(Type ty) { return isa<Float8E5M2FNUZType>(ty); }
+static bool isFP8(Type ty) { return isa<Float8E4M3FNUZType, Float8E4M3FNType>(ty); }
+static bool isBF8(Type ty) { return isa<Float8E5M2FNUZType, Float8E5M2Type>(ty); }
 
 static Type getMfmaABType(MLIRContext *ctx, Type elemTy, int32_t mn, int32_t k = 0) {
   if (elemTy.isF32())
@@ -124,10 +122,15 @@ static Type getMfmaABType(MLIRContext *ctx, Type elemTy, int32_t mn, int32_t k =
     return VectorType::get({vecSize}, elemTy);
   }
   if (elemTy.getIntOrFloatBitWidth() == 8) {
-    // Pack the per-lane 8-bit operands into a single integer. K=32/16 tiles
-    // hold 8 elems (i64, gfx942+ fp8/i8); K=16/8 tiles hold 4 (i32, gfx90a i8).
-    int numElems = mn * k / 64;
-    return IntegerType::get(ctx, numElems * 8);
+    // Per-lane 8-bit operands travel packed: 4 bytes (gfx90a i8 16x16x16 / 32x32x8) as an i32,
+    // 8 bytes as an i64, 16 bytes (gfx950 i8 16x16x64 / 32x32x32) as 4 x i32.
+    int64_t bytes = mn * k / 64;
+    if (bytes == 4)
+      return IntegerType::get(ctx, 32);
+    if (bytes == 8)
+      return IntegerType::get(ctx, 64);
+    if (bytes == 16)
+      return VectorType::get({4}, IntegerType::get(ctx, 32));
   }
   return nullptr;
 }
@@ -142,9 +145,17 @@ static int64_t getMfmaAccVecSize(int32_t m, int32_t n, Type elemTyA) {
 
 FailureOr<Value> MmaOpCDNA3_MFMAType::emitAtomCallSSA(OpBuilder &builder, Location loc,
                                                       Type resultTy, Type mmaAtomTyArg, Type dTyArg,
-                                                      Type aTyArg, Type bTyArg, Type cTyArg,
-                                                      Value atomVal, Value d, Value a, Value b,
+                                                      TypeRange aTyArgs, TypeRange bTyArgs,
+                                                      Type cTyArg, Value atomVal, Value d,
+                                                      ValueRange aValues, ValueRange bValues,
                                                       Value c) const {
+  if (aValues.size() != 1 || bValues.size() != 1) {
+    emitError(loc, "this MMA atom does not support auxiliary operands");
+    return failure();
+  }
+  Value a = aValues.front();
+  Value b = bValues.front();
+
   int32_t m = getM();
   int32_t n = getN();
   int32_t k = getK();
@@ -173,8 +184,8 @@ FailureOr<Value> MmaOpCDNA3_MFMAType::emitAtomCallSSA(OpBuilder &builder, Locati
 
 #define DISPATCH_MFMA_SSA(M_, K_, PRED, OP)                                                        \
   if (m == M_ && n == M_ && k == K_ && (PRED)) {                                                   \
-    auto zeroAttr = builder.getI32IntegerAttr(0);                                                  \
-    return ROCDL::OP::create(builder, loc, accTy, a, b, c, zeroAttr, zeroAttr, zeroAttr)           \
+    return ROCDL::OP::create(builder, loc, accTy, a, b, c, (uint32_t)0, (uint32_t)0,               \
+                             ROCDL::MFMAPermB::none)                                               \
         .getResult();                                                                              \
   }
 
@@ -216,6 +227,8 @@ FailureOr<Value> MmaOpCDNA3_MFMAType::emitAtomCallSSA(OpBuilder &builder, Locati
   // gfx90a (CDNA2) i8 MFMA: narrower K (4 packed i8 → i32 operands).
   DISPATCH_MFMA_SSA(16, 16, elemTyA.isInteger(8) && elemTyB.isInteger(8), mfma_i32_16x16x16i8)
   DISPATCH_MFMA_SSA(32, 8, elemTyA.isInteger(8) && elemTyB.isInteger(8), mfma_i32_32x32x8i8)
+  DISPATCH_MFMA_SSA(16, 64, elemTyA.isInteger(8) && elemTyB.isInteger(8), mfma_i32_16x16x64_i8)
+  DISPATCH_MFMA_SSA(32, 32, elemTyA.isInteger(8) && elemTyB.isInteger(8), mfma_i32_32x32x32_i8)
 
 #undef DISPATCH_MFMA_SSA
 
@@ -223,9 +236,17 @@ FailureOr<Value> MmaOpCDNA3_MFMAType::emitAtomCallSSA(OpBuilder &builder, Locati
 }
 
 LogicalResult MmaOpCDNA3_MFMAType::emitAtomCall(OpBuilder &builder, Location loc, Type mmaAtomTy,
-                                                Type dMemTy, Type aMemTy, Type bMemTy, Type cMemTy,
-                                                Value atomVal, Value dPtr, Value aPtr, Value bPtr,
+                                                Type dMemTy, TypeRange aMemTys, TypeRange bMemTys,
+                                                Type cMemTy, Value atomVal, Value dPtr,
+                                                ValueRange aPtrs, ValueRange bPtrs,
                                                 Value cPtr) const {
+  if (aPtrs.size() != 1 || bPtrs.size() != 1) {
+    emitError(loc, "this MMA atom does not support auxiliary operands");
+    return failure();
+  }
+  Value aPtr = aPtrs.front();
+  Value bPtr = bPtrs.front();
+
   int32_t m = getM();
   int32_t n = getN();
   int32_t k = getK();

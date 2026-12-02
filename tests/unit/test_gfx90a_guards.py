@@ -41,13 +41,13 @@ def test_cdna_classifiers():
 
 
 def _patch_arch(monkeypatch, arch):
-    monkeypatch.setattr("flydsl.expr.typing.get_rocm_arch", lambda: arch)
+    monkeypatch.setattr("kernels.common.kernels_common.get_rocm_arch", lambda: arch)
 
 
 @pytest.mark.l1a_compile_no_target_dialect
 @pytest.mark.parametrize("arch", ["gfx90a", "gfx908", "gfx1100", "gfx1101"])
 def test_default_f8_type_rejects_archs_without_fp8(monkeypatch, arch):
-    from flydsl.expr.typing import default_f8_type
+    from kernels.common.kernels_common import default_f8_type
 
     _patch_arch(monkeypatch, arch)
     with pytest.raises(RuntimeError, match="no native FP8"):
@@ -58,7 +58,7 @@ def test_default_f8_type_rejects_archs_without_fp8(monkeypatch, arch):
 @pytest.mark.parametrize("arch", ["gfx942", "gfx950", "gfx1201"])
 def test_default_f8_type_allows_fp8_archs(monkeypatch, arch):
     from flydsl._mlir import ir
-    from flydsl.expr.typing import default_f8_type
+    from kernels.common.kernels_common import default_f8_type
 
     _patch_arch(monkeypatch, arch)
     # Must NOT raise the "no native FP8" RuntimeError; builds a real fp8 type.

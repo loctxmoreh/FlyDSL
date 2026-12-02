@@ -15,11 +15,14 @@ Usage::
 
 from __future__ import annotations
 
+import inspect
 from functools import lru_cache
-from typing import Dict, Optional, Type
+from typing import Dict, List, Optional, Type
 
 from ...utils import env
+from .base import AOTRuntimeConfig as AOTRuntimeConfig
 from .base import BaseBackend, GPUTarget
+from .ktrace import KtraceBackend
 
 _registry: Dict[str, Type[BaseBackend]] = {}
 
@@ -43,6 +46,33 @@ def register_backend(name: str, backend_cls: type, *, force: bool = False) -> No
 def compile_backend_name() -> str:
     """Return the active backend id from env (default ``'rocm'``)."""
     return (env.compile.backend or "rocm").lower()
+
+
+def _get_backend_class(name: Optional[str] = None) -> Type[BaseBackend]:
+    """Resolve a registered backend class without detecting a GPU target.
+
+    *name* defaults to ``FLYDSL_COMPILE_BACKEND`` (or ``'rocm'``).
+    """
+    name = (name or compile_backend_name()).lower()
+    backend_cls = _registry.get(name)
+    if backend_cls is None:
+        if name in _import_errors:
+            raise ImportError(f"Compile backend '{name}' failed to import") from _import_errors[name]
+        available = ", ".join(sorted(_registry)) or "(none)"
+        raise ValueError(f"Unknown compile backend '{name}'. Registered backends: {available}")
+    return backend_cls
+
+
+def resolve_llvm_address_space(address_space) -> int:
+    """Map a Fly pointer address space using the active compile backend."""
+    name = compile_backend_name()
+    backend_cls = _registry.get(name)
+    if backend_cls is None:
+        if name in _import_errors:
+            raise ImportError(f"Compile backend '{name}' failed to import") from _import_errors[name]
+        available = ", ".join(sorted(_registry)) or "(none)"
+        raise ValueError(f"Unknown compile backend '{name}'. Registered backends: {available}")
+    return backend_cls.llvm_address_space(address_space)
 
 
 @lru_cache(maxsize=4)
@@ -87,6 +117,27 @@ def get_backend(name: Optional[str] = None, *, arch: str = "") -> BaseBackend:
             raise ValueError(f"Unknown compile backend '{name}'. Registered backends: {available}")
         arch = backend_cls.detect_target().arch
     return _make_backend(name, arch)
+
+
+def _runtime_lib_basenames(name: Optional[str] = None) -> List[str]:
+    """JIT runtime library basenames of backend *name*.
+
+    Detects a GPU target only for a backend that defines
+    ``jit_runtime_lib_basenames`` as an instance method.
+    """
+    backend_cls = _get_backend_class(name)
+    if isinstance(inspect.getattr_static(backend_cls, "jit_runtime_lib_basenames"), (classmethod, staticmethod)):
+        return backend_cls.jit_runtime_lib_basenames()
+    return get_backend(name).jit_runtime_lib_basenames()
+
+
+def get_ktrace_backend(name: Optional[str] = None) -> KtraceBackend:
+    return _get_backend_class(name).ktrace_backend()
+
+
+def current_target() -> GPUTarget:
+    """The :class:`GPUTarget` being compiled for right now."""
+    return get_backend().target
 
 
 # -- auto-discover built-in backends (Triton-style directory scan) --------
@@ -161,7 +212,11 @@ _discover_entry_point_backends()
 __all__ = [
     "BaseBackend",
     "GPUTarget",
+    "KtraceBackend",
     "compile_backend_name",
+    "current_target",
     "get_backend",
+    "get_ktrace_backend",
     "register_backend",
+    "resolve_llvm_address_space",
 ]

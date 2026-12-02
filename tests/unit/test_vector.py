@@ -12,8 +12,9 @@ Vector operations and verify the generated IR text.
 import pytest
 
 from flydsl._mlir import ir
-from flydsl._mlir.dialects import arith, func
+from flydsl._mlir.dialects import func
 from flydsl.expr import math as fmath
+from flydsl.expr.arith import FastMathFlags
 from flydsl.expr.numeric import (
     BFloat16,
     Boolean,
@@ -529,7 +530,7 @@ class TestReduction:
     def test_reduce_with_fastmath(self):
         def build(a):
             ta = Vector(a, 8, Float32)
-            fm = arith.FastMathFlags.fast
+            fm = FastMathFlags.fast
             _ = ta.reduce(ReductionOp.ADD, fastmath=fm)
 
         ir_text = _build_module(build)
@@ -633,7 +634,7 @@ class TestReduction:
 
     def test_reduce_combining_kind_direct(self):
         """reduce() accepts raw CombiningKind."""
-        from flydsl._mlir.dialects.vector import CombiningKind
+        from flydsl._mlir.dialects._vector_enum_gen import CombiningKind
 
         def build(a):
             ta = Vector(a, 8, Float32)
@@ -687,6 +688,22 @@ class TestElementAccess:
                 ta["bad"]
 
         _build_module(build)
+
+    def test_getitem_slice(self):
+        """A static slice selects flat positions (step and negative bounds as in Python)."""
+
+        def build(a):
+            ta = Vector(a, 8, Float32)
+            for sub, n in ((ta[4:8], 4), (ta[1::2], 4), (ta[-3::-2], 3)):
+                assert isinstance(sub, Vector) and sub.shape == (n,) and sub.dtype is Float32
+            with pytest.raises(IndexError):
+                ta[4:4]
+            with pytest.raises(TypeError):
+                ta[ta[0] :]
+
+        ir_text = _build_module(build)
+        for mask in ("[4, 5, 6, 7]", "[1, 3, 5, 7]", "[5, 3, 1]"):
+            assert mask in ir_text
 
 
 # ===========================================================================
@@ -834,8 +851,6 @@ class TestFmath:
         assert "math.rsqrt" in ir_text
 
     def test_fastmath_flag(self):
-        from flydsl.expr.arith import FastMathFlags
-
         def build(a):
             ta = Vector(a, 8, Float32)
             _ = fmath.exp2(ta, fastmath=FastMathFlags.fast)

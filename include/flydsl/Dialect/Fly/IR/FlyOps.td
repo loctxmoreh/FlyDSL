@@ -5,6 +5,7 @@
 #define FLY_OPS
 
 include "mlir/IR/OpBase.td"
+include "mlir/Dialect/LLVMIR/LLVMOpBase.td"
 include "mlir/Interfaces/SideEffectInterfaces.td"
 include "mlir/Interfaces/InferTypeOpInterface.td"
 include "mlir/Bytecode/BytecodeOpInterface.td"
@@ -22,6 +23,8 @@ def Fly_TensorLikeType : AnyTypeOf<[Fly_CoordTensor, Fly_MemRef]>;
 def Fly_NarrowLayoutType : AnyTypeOf<[Fly_Layout, Fly_ComposedLayout]>;
 def Fly_LayoutLikeType : AnyTypeOf<[Fly_NarrowLayoutType, Fly_TensorLikeType]>;
 def Fly_IntTupleLikeType : AnyTypeOf<[Fly_IntTuple, Fly_LayoutLikeType]>;
+// What a dynamic leaf binds: an integer, or the handle of a fast-divmod divisor.
+def Fly_DynamicLeafType : AnyTypeOf<[I32, I64, Fly_FastDivMod]>;
 
 //===----------------------------------------------------------------------===//
 // Constraints
@@ -45,22 +48,22 @@ def Fly_StaticOp : Fly_Op<"static", [Pure]> {
 }
 
 def Fly_MakeIntTupleOp : Fly_Op<"make_int_tuple", [Pure]> {
-  let arguments = (ins Variadic<AnyTypeOf<[I32,I64]>>:$dyncElems);
+  let arguments = (ins Variadic<Fly_DynamicLeafType>:$dyncElems);
   let results = (outs Fly_IntTuple:$result);
 }
 
 def Fly_MakeShapeOp : Fly_Op<"make_shape", [Pure]> {
-  let arguments = (ins Variadic<AnyTypeOf<[I32,I64]>>:$dyncElems);
+  let arguments = (ins Variadic<Fly_DynamicLeafType>:$dyncElems);
   let results = (outs Fly_IntTuple:$result);
 }
 
 def Fly_MakeStrideOp : Fly_Op<"make_stride", [Pure]> {
-  let arguments = (ins Variadic<AnyTypeOf<[I32,I64]>>:$dyncElems);
+  let arguments = (ins Variadic<Fly_DynamicLeafType>:$dyncElems);
   let results = (outs Fly_IntTuple:$result);
 }
 
 def Fly_MakeCoordOp : Fly_Op<"make_coord", [Pure]> {
-  let arguments = (ins Variadic<AnyTypeOf<[I32,I64]>>:$dyncElems);
+  let arguments = (ins Variadic<Fly_DynamicLeafType>:$dyncElems);
   let results = (outs Fly_IntTuple:$result);
 }
 
@@ -84,6 +87,12 @@ def Fly_MakeComposedLayoutOp : Fly_Op<"make_composed_layout", [Pure, DeclareOpIn
                        Fly_IntTuple:$offset,
                        Fly_NarrowLayoutType:$outer);
   let results = (outs Fly_ComposedLayout:$result);
+}
+
+// Operands fill the dynamic leaves of the tile's layouts in Core traversal order.
+def Fly_MakeTileOp : Fly_Op<"make_tile", [Pure]> {
+  let arguments = (ins Variadic<Fly_DynamicLeafType>:$dyncElems);
+  let results = (outs Fly_Tile:$result);
 }
 
 def Fly_MakeIdentityLayoutOp : Fly_Op<"make_identity_layout", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
@@ -114,11 +123,14 @@ def Fly_MakeFragmentLayoutLikeOp : Fly_Op<"make_fragment_layout_like", [Pure, De
 def Fly_GetScalarOp : Fly_Op<"get_scalar", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let arguments = (ins Fly_IntTuple:$int_tuple);
   let results = (outs AnyType:$result);
+  let hasFolder = 1;
 }
 
+// The dynamic leaves of the input; its static leaves live in the type.
 def Fly_GetLeavesOp : Fly_Op<"get_leaves", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
-  let arguments = (ins Fly_IntTuple:$input, DefaultValuedAttr<BoolAttr, "false">:$dynamicOnly);
-  let results = (outs Variadic<AnyTypeOf<[I32, I64]>>:$results);
+  let arguments = (ins AnyTypeOf<[Fly_IntTuple, Fly_Layout, Fly_Tile,
+      Fly_ComposedLayout, Fly_CoordTensor, Fly_MemRef]>:$input);
+  let results = (outs Variadic<Fly_DynamicLeafType>:$results);
 }
 
 def Fly_GetShapeOp : Fly_Op<"get_shape", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
@@ -139,6 +151,7 @@ def Fly_GetLayoutOp : Fly_Op<"get_layout", [Pure, DeclareOpInterfaceMethods<Infe
 def Fly_GetIterOp : Fly_Op<"get_iter", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let arguments = (ins Fly_TensorLikeType:$memref);
   let results = (outs Fly_IteratorLikeType:$result);
+  let hasFolder = 1;
 }
 
 
@@ -294,12 +307,12 @@ def Fly_ComplementOp : Fly_Op<"complement", [Pure, DeclareOpInterfaceMethods<Inf
 }
 
 def Fly_RightInverseOp : Fly_Op<"right_inverse", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
-  let arguments = (ins Fly_NarrowLayoutType:$layout);
-  let results = (outs Fly_NarrowLayoutType:$result);
+  let arguments = (ins Fly_Layout:$layout);
+  let results = (outs Fly_Layout:$result);
 }
 def Fly_LeftInverseOp : Fly_Op<"left_inverse", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
-  let arguments = (ins Fly_NarrowLayoutType:$layout);
-  let results = (outs Fly_NarrowLayoutType:$result);
+  let arguments = (ins Fly_Layout:$layout);
+  let results = (outs Fly_Layout:$result);
 }
 
 class Fly_LayoutDivideOp<string mnemonic>
@@ -346,9 +359,16 @@ def Fly_MakeMmaAtomOp : Fly_Op<"make_mma_atom", [Pure]> {
 }
 
 def Fly_MakeCopyAtomOp : Fly_Op<"make_copy_atom", [Pure]> {
-  let arguments = (ins I32Attr:$valBits);
+  let arguments = (ins Variadic<AnyType>:$args, I32Attr:$valBits);
   let results = (outs Fly_CopyAtom:$result);
-  let assemblyFormat = "attr-dict `:` qualified(type($result))";
+  let assemblyFormat = [{
+    (`(` $args^ `:` type($args) `)`)? attr-dict `:` qualified(type($result))
+  }];
+  let builders = [
+    OpBuilder<(ins "::mlir::Type":$result, "int32_t":$valBits), [{
+      build($_builder, $_state, result, ::mlir::ValueRange{}, valBits);
+    }]>
+  ];
 }
 
 def Fly_AtomSetValueOp : Fly_Op<"atom.set_value", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
@@ -358,10 +378,16 @@ def Fly_AtomSetValueOp : Fly_Op<"atom.set_value", [Pure, DeclareOpInterfaceMetho
 }
 
 def Fly_CopyAtomCall : Fly_Op<"copy_atom_call"> {
-  let arguments = (ins Fly_CopyAtom:$copyAtom, Fly_MemRef:$src, Fly_MemRef:$dst, Optional<Fly_MemRef>:$pred);
+  let arguments = (ins Fly_CopyAtom:$copyAtom, Fly_TensorLikeType:$src,
+                       Fly_TensorLikeType:$dst, Optional<Fly_MemRef>:$pred);
 }
-def Fly_MmaAtomCall : Fly_Op<"mma_atom_call"> {
-  let arguments = (ins Fly_MmaAtom:$mmaAtom, Fly_MemRef:$d, Fly_MemRef:$a, Fly_MemRef:$b, Fly_MemRef:$c);
+def Fly_MmaAtomCall : Fly_Op<"mma_atom_call", [AttrSizedOperandSegments]> {
+  let hasVerifier = 1;
+  let arguments = (ins Fly_MmaAtom:$mmaAtom, Fly_MemRef:$d,
+                       Variadic<Fly_MemRef>:$a, Variadic<Fly_MemRef>:$b, Fly_MemRef:$c);
+  let assemblyFormat = "`(` $mmaAtom `,` $d `,` custom<VariadicOperandGroup>($a) `,` "
+                       "custom<VariadicOperandGroup>($b) `,` $c `)` "
+                       "attr-dict `:` functional-type(operands, results)";
 }
 
 def Fly_CopyAtomCallSSA : Fly_Op<"copy_atom_call_ssa", [AttrSizedOperandSegments]> {
@@ -369,10 +395,14 @@ def Fly_CopyAtomCallSSA : Fly_Op<"copy_atom_call_ssa", [AttrSizedOperandSegments
                        Optional<AnyType>:$dst, Optional<AnyType>:$pred);
   let results = (outs Variadic<AnyType>:$results);
 }
-def Fly_MmaAtomCallSSA : Fly_Op<"mma_atom_call_ssa"> {
+def Fly_MmaAtomCallSSA : Fly_Op<"mma_atom_call_ssa", [AttrSizedOperandSegments]> {
+  let hasVerifier = 1;
   let arguments = (ins Fly_MmaAtom:$mmaAtom, Optional<AnyType>:$d,
-                       AnyType:$a, AnyType:$b, AnyType:$c);
+                       Variadic<AnyType>:$a, Variadic<AnyType>:$b, AnyType:$c);
   let results = (outs Variadic<AnyType>:$results);
+  let assemblyFormat = "`(` $mmaAtom `,` custom<VariadicOperandGroup>($a) `,` "
+                       "custom<VariadicOperandGroup>($b) `,` $c `)` "
+                       "(`dst` `=` $d^)? attr-dict `:` functional-type(operands, results)";
 }
 
 def Fly_MakeTiledCopyOp : Fly_Op<"make_tiled_copy", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
@@ -383,6 +413,20 @@ def Fly_MakeTiledMmaOp : Fly_Op<"make_tiled_mma", [Pure, DeclareOpInterfaceMetho
   let arguments = (ins AnyType:$mmaAtom, Fly_Layout:$atomLayout, Optional<Fly_Tile>:$permutation);
   let results = (outs Fly_TiledMma:$result);
   let assemblyFormat = "`(` $mmaAtom `,` $atomLayout (`,` $permutation^)? `)` attr-dict `:` functional-type(operands, results)";
+}
+
+def Fly_GetCopyAtomOp : Fly_Op<"get_copy_atom", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let summary = "Extract the copy atom and its runtime state from a tiled copy";
+  let arguments = (ins Fly_TiledCopy:$tiledCopy);
+  let results = (outs Fly_CopyAtom:$result);
+  let assemblyFormat = "`(` $tiledCopy `)` attr-dict `:` functional-type(operands, results)";
+}
+
+def Fly_GetMmaAtomOp : Fly_Op<"get_mma_atom", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let summary = "Extract the MMA atom and its runtime state from a tiled MMA";
+  let arguments = (ins Fly_TiledMma:$tiledMma);
+  let results = (outs Fly_MmaAtom:$result);
+  let assemblyFormat = "`(` $tiledMma `)` attr-dict `:` functional-type(operands, results)";
 }
 
 def Fly_TiledCopyPartitionSrcOp : Fly_Op<"tiled_copy.partition_src", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
@@ -415,14 +459,27 @@ def Fly_MmaMakeFragmentOp : Fly_Op<"mma.make_fragment", [Pure, DeclareOpInterfac
 }
 
 def Fly_CopyOp : Fly_Op<"copy"> {
-  let arguments = (ins AnyType:$copyAtom, Fly_MemRef:$src, Fly_MemRef:$dst, Optional<Fly_MemRef>:$pred);
+  let arguments = (ins AnyType:$copyAtom, Fly_TensorLikeType:$src, Fly_TensorLikeType:$dst,
+                       Optional<Fly_MemRef>:$pred);
   let assemblyFormat = "`(` $copyAtom `,` $src `,` $dst (`,` $pred^)? `)` attr-dict `:` functional-type(operands, results)";
 }
-def Fly_GemmOp : Fly_Op<"gemm"> {
-  let arguments = (ins AnyType:$mmaAtom, Fly_MemRef:$d, Fly_MemRef:$a, Fly_MemRef:$b, Fly_MemRef:$c,
+def Fly_GemmOp : Fly_Op<"gemm", [AttrSizedOperandSegments]> {
+  let summary = "Fully expand tiled GEMM with variadic A and B operand groups";
+  let description = [{
+    Each A/B group contains the primary tensor followed by any auxiliary tensors
+    required by the MMA atom, such as scales or sparsity metadata. All tensors in
+    a group share the tile dimensions (modes after mode 0); their mode-0 sizes and
+    element types are defined by the atom. Expansion slices every tensor in the
+    group at the same tile coordinate.
+    The group is preserved for atom lowering.
+  }];
+  let arguments = (ins AnyType:$mmaAtom, Fly_MemRef:$d,
+                       Variadic<Fly_MemRef>:$a, Variadic<Fly_MemRef>:$b, Fly_MemRef:$c,
                        OptionalAttr<Fly_GemmTraversalOrderAttr>:$traversalOrder,
                        Optional<Fly_Layout>:$traversalLayout);
-  let assemblyFormat = "`(` $mmaAtom `,` $d `,` $a `,` $b `,` $c `)` (`traversalLayout` `=` $traversalLayout^)? "
+  let assemblyFormat = "`(` $mmaAtom `,` $d `,` custom<VariadicOperandGroup>($a) `,` "
+                       "custom<VariadicOperandGroup>($b) `,` $c `)` "
+                       "(`traversalLayout` `=` $traversalLayout^)? "
                        "attr-dict `:` functional-type(operands, results)";
 }
 
@@ -430,7 +487,7 @@ def Fly_GemmOp : Fly_Op<"gemm"> {
 // MemRef and Ptr operations
 //===----------------------------------------------------------------------===//
 
-def Fly_MakePtrOp : Fly_Op<"make_ptr", []> {
+def Fly_MakePtrOp : Fly_Op<"make_ptr", [DeclareOpInterfaceMethods<Fly_ResourceUsageOpInterface>]> {
   let arguments = (ins Variadic<AnyType>:$args, OptionalAttr<DictionaryAttr>:$dictAttrs);
   let results = (outs Fly_Pointer:$result);
 }
@@ -446,6 +503,10 @@ def Fly_IntToPtrOp : Fly_Op<"inttoptr", [Pure]> {
 def Fly_PtrToIntOp : Fly_Op<"ptrtoint", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let arguments = (ins Fly_Pointer:$ptr);
   let results = (outs AnyTypeOf<[I64, I32]>:$result);
+}
+def Fly_ToLLVMPtrOp : Fly_Op<"to_llvm_ptr", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let arguments = (ins Fly_Pointer:$ptr, I32Attr:$llvm_address_space);
+  let results = (outs LLVM_AnyPointer:$result);
 }
 def Fly_AddOffsetOp : Fly_Op<"add_offset", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
   let arguments = (ins Fly_IteratorLikeType:$ptr, Fly_IntTuple:$offset);
@@ -492,6 +553,29 @@ def Fly_MemRefLoadOp : Fly_Op<"memref.load", [DeclareOpInterfaceMethods<InferTyp
 }
 def Fly_MemRefStoreOp : Fly_Op<"memref.store", []> {
   let arguments = (ins AnyType:$value, Fly_MemRef:$memref, Fly_IntTuple:$indices);
+}
+
+//===----------------------------------------------------------------------===//
+// Fast division
+//===----------------------------------------------------------------------===//
+
+// The handle of `divisor`, an i32 or i64 in [1, 2^(width-1)): the divisor with
+// the magic numbers of its fast division.
+def Fly_MakeFastDivModOp : Fly_Op<"make_fast_divmod", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$divisor);
+  let results = (outs Fly_FastDivMod:$result);
+}
+
+// The quotient and remainder of `dividend`, as wide as the divisor and in
+// [0, 2^(width-1)), by a multiply-high, an add and a shift.
+def Fly_FastDivModOp : Fly_Op<"fast_divmod", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let arguments = (ins AnyTypeOf<[I32, I64]>:$dividend, Fly_FastDivMod:$divisor);
+  let results = (outs AnyTypeOf<[I32, I64]>:$quotient, AnyTypeOf<[I32, I64]>:$remainder);
+}
+
+def Fly_FastDivModGetDivisorOp : Fly_Op<"fast_divmod_get_divisor", [Pure, DeclareOpInterfaceMethods<InferTypeOpInterface>]> {
+  let arguments = (ins Fly_FastDivMod:$divisor);
+  let results = (outs AnyTypeOf<[I32, I64]>:$result);
 }
 
 //===----------------------------------------------------------------------===//

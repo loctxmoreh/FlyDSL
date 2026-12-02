@@ -6,6 +6,7 @@
 
 #include "mlir/Bytecode/BytecodeOpInterface.h"
 #include "mlir/Dialect/GPU/IR/CompilationInterfaces.h"
+#include "mlir/Dialect/LLVMIR/LLVMDialect.h"
 #include "mlir/IR/Attributes.h"
 #include "mlir/IR/BuiltinAttributes.h"
 #include "mlir/IR/BuiltinOps.h"
@@ -17,10 +18,26 @@
 #include "mlir/Interfaces/InferTypeOpInterface.h"
 #include "mlir/Interfaces/SideEffectInterfaces.h"
 
+#include "flydsl/Core/Trait.hpp"
+
 #include "flydsl/Dialect/Fly/IR/FlyDialect.h.inc"
 #include "flydsl/Dialect/Fly/IR/FlyEnums.h.inc"
 
+namespace mlir::fly {
+
+struct ResourceUsage {
+  enum Kind { Allocate, Free };
+
+  Kind kind;
+  Attribute resource;
+  int64_t amount;
+  Value allocation;
+};
+
+} // namespace mlir::fly
+
 #include "flydsl/Dialect/Fly/IR/FlyAttrInterfaces.h.inc"
+#include "flydsl/Dialect/Fly/IR/FlyOpInterfaces.h.inc"
 #include "flydsl/Dialect/Fly/IR/FlyTypeInterfaces.h.inc"
 
 #define GET_ATTRDEF_CLASSES
@@ -53,6 +70,10 @@ class WholeTileCopy : public TypeTrait::TraitBase<ConcreteType, WholeTileCopy> {
 
 ParseResult parseMNKDimensionList(AsmParser &parser, int32_t &m, int32_t &n, int32_t &k);
 void printMNKDimensionList(AsmPrinter &printer, int32_t m, int32_t n, int32_t k);
+
+ParseResult parseVariadicOperandGroup(OpAsmParser &parser,
+                                      SmallVectorImpl<OpAsmParser::UnresolvedOperand> &operands);
+void printVariadicOperandGroup(OpAsmPrinter &printer, Operation *op, OperandRange operands);
 
 } // namespace mlir::fly
 

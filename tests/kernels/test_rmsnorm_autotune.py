@@ -3,9 +3,32 @@
 
 """GPU contracts for the direct RMSNorm autotune adopter."""
 
+import json
+import os
 import re
+from pathlib import Path
 
 import pytest
+
+
+def _extract_max_flat_workgroup_size(ir_text: str):
+    """Extract max_flat_workgroup_size from compiled IR (plain-text or msgpack)."""
+    m = re.search(r"max_flat_workgroup_size\s*=\s*(\d+)", ir_text)
+    if m:
+        return int(m.group(1))
+    key = ".max_flat_workgroup_size"
+    idx = ir_text.find(key)
+    if idx < 0:
+        return None
+    after = ir_text[idx + len(key) :]
+    m = re.match("\\\\CD\\\\([0-9A-Fa-f]{2})\\\\([0-9A-Fa-f]{2})", after)
+    if m:
+        return (int(m.group(1), 16) << 8) | int(m.group(2), 16)
+    m = re.match("\\\\CC\\\\([0-9A-Fa-f]{2})", after)
+    if m:
+        return int(m.group(1), 16)
+    return None
+
 
 pytestmark = [pytest.mark.l2_device, pytest.mark.rocm_lower]
 
@@ -26,10 +49,13 @@ EPS = 1e-5
 @pytest.fixture(autouse=True)
 def _isolated_tuner(tmp_path, monkeypatch):
     _rmsnorm_tuner.cache.clear()
+    _rmsnorm_tuner._artifact_cache.clear()
     monkeypatch.setattr(_rmsnorm_tuner, "_cache_file", tmp_path / "rmsnorm.json")
+    monkeypatch.setenv("FLYDSL_AUTOTUNE_CONFIG_DIR", str(tmp_path / "artifacts"))
     monkeypatch.delenv("FLYDSL_AUTOTUNE", raising=False)
     yield
     _rmsnorm_tuner.cache.clear()
+    _rmsnorm_tuner._artifact_cache.clear()
 
 
 def _reference(x, g):
@@ -63,13 +89,16 @@ def test_rmsnorm_direct_specializes_known_block_size(weight_dtype, weight_dtype_
     compiled = flyc.compile(rmsnorm_direct, *compile_args)
     stream.synchronize()
     artifact = compiled._keepalive
+    # Pre-lowering IR is process-local, so a cache-loaded artifact carries none.
+    source_ir = artifact.source_ir
 
-    assert "known_block_size = array<i32: 512, 1, 1>" in artifact.source_ir
-    match = re.search(r"max_flat_workgroup_size\s*=\s*(\d+)", artifact.ir)
-    assert match is not None and int(match.group(1)) == 512
-    if weight_dtype == torch.float32:
+    if source_ir is not None:
+        assert "known_block_size = array<i32: 512, 1, 1>" in source_ir
+    max_wg = _extract_max_flat_workgroup_size(artifact.ir)
+    assert max_wg is not None and max_wg == 512, f"expected max_flat_workgroup_size=512, got {max_wg}"
+    if weight_dtype == torch.float32 and source_ir is not None:
         weight_copy_type = "!fly.copy_atom<!fly_rocdl.cdna3.buffer_copy<128>, 32>"
-        assert artifact.source_ir.count(weight_copy_type) >= 3
+        assert source_ir.count(weight_copy_type) >= 3
     _assert_close(out, ref)
 
 
@@ -98,6 +127,11 @@ def test_rmsnorm_autotuned_default_uses_current_stream_and_skips_search(monkeypa
 
 def test_rmsnorm_autotuned_search_then_cache_hit(monkeypatch):
     completed = 0
+    target = next(
+        index
+        for index, config in enumerate(_SEARCH_CONFIGS, start=1)
+        if config.kwargs["BLOCK_THREADS"] == 128 and config.waves_per_eu == 2
+    )
     x, g, ref = _inputs(M=8)
     out = torch.empty_like(x)
     stream = torch.cuda.Stream()
@@ -110,7 +144,7 @@ def test_rmsnorm_autotuned_search_then_cache_hit(monkeypatch):
         call()
         stream.synchronize()
         completed += 1
-        return float(completed)
+        return 0.0 if completed == target else float(completed)
 
     monkeypatch.setattr(_rmsnorm_tuner, "_do_bench", bench_once)
     monkeypatch.setenv("FLYDSL_AUTOTUNE", "1")
@@ -119,6 +153,19 @@ def test_rmsnorm_autotuned_search_then_cache_hit(monkeypatch):
 
     assert completed == len(_SEARCH_CONFIGS)
     _assert_close(out, ref)
+
+    artifacts = list(Path(os.environ["FLYDSL_AUTOTUNE_CONFIG_DIR"]).glob("*.json"))
+    assert len(artifacts) == 1
+    payload = json.loads(artifacts[0].read_text())
+    assert payload["identity"]["key"] == {
+        "m_in": x.shape[0],
+        "N": x.shape[1],
+        "dtype_str": "bf16",
+        "weight_dtype_str": "bf16",
+    }
+    assert payload["identity"]["device"]["name"] == torch.cuda.get_device_name(x.device)
+    assert payload["config"]["BLOCK_THREADS"] == 128
+    assert payload["config"]["waves_per_eu"] == 2
 
     call_kwargs = {
         "N": x.shape[1],
@@ -143,6 +190,27 @@ def test_rmsnorm_autotuned_search_then_cache_hit(monkeypatch):
 
     assert completed == len(_SEARCH_CONFIGS)
     _assert_close(cached, ref)
+
+    # A fresh serving decision with no winner cache must load the emitted
+    # artifact without evaluating the default or search space.
+    _rmsnorm_tuner.cache.clear()
+    _rmsnorm_tuner._artifact_cache.clear()
+    monkeypatch.setattr(
+        _rmsnorm_tuner,
+        "default",
+        lambda *args, **kwargs: pytest.fail("offline artifact should take precedence over default"),
+    )
+    monkeypatch.setattr(
+        _rmsnorm_tuner,
+        "configs",
+        lambda *args, **kwargs: pytest.fail("offline hit should not construct search configs"),
+    )
+    offline = torch.empty_like(x)
+    rmsnorm_autotuned(x, g, offline, x.shape[0], stream=raw_stream)
+    stream.synchronize()
+
+    assert completed == len(_SEARCH_CONFIGS)
+    _assert_close(offline, ref)
 
 
 def test_rmsnorm_weight_dtype_has_distinct_tuning_identity():

@@ -8,7 +8,6 @@
 
 #include "flydsl/Dialect/Fly/IR/FlyDialect.h"
 #include "flydsl/Dialect/Fly/Transforms/Passes.h"
-#include "flydsl/Dialect/Fly/Utils/LayoutUtils.h"
 #include "flydsl/Dialect/Fly/Utils/PointerUtils.h"
 
 using namespace mlir;
@@ -23,17 +22,30 @@ namespace fly {
 
 namespace {
 
-bool isEligibleToPromote(fly::MemRefType memRefTy) {
+Value getIter(OpBuilder &builder, Location loc, Value tensor) {
+  // TODO: is it possible that the tensor has a composed layout here?
+  if (auto view = tensor.getDefiningOp<MakeViewOp>())
+    return view.getIter();
+  return GetIterOp::create(builder, loc, tensor);
+}
+
+// A copy operand may be a coordinate tensor rather than a memref (it names a
+// position, not storage), and such an operand is never register-promotable.
+bool isEligibleToPromote(Type ty) {
+  auto memRefTy = dyn_cast<fly::MemRefType>(ty);
+  if (!memRefTy)
+    return false;
   if (!isGenericAddressSpace<AddressSpace::Register>(memRefTy.getAddressSpace()))
     return false;
   auto layoutAttr = dyn_cast<LayoutAttr>(memRefTy.getLayout());
   if (!layoutAttr)
     return false;
-  LayoutBuilder<LayoutAttr> builder(memRefTy.getContext());
-  auto coalesced = layoutCoalesce(builder, layoutAttr);
-  if (!coalesced.isLeaf())
+  auto coalesced = core::coalesce(layoutAttr.getRef());
+  if (coalesced.isError())
     return false;
-  return coalesced.getStride().isLeafStaticValue(1) || coalesced.getShape().isLeafStaticValue(1);
+  if (!coalesced.shape().isLeaf())
+    return false;
+  return coalesced.stride().isOne() || coalesced.shape().isOne();
 }
 
 class FlyConvertAtomCallToSSAFormPass
@@ -49,36 +61,43 @@ public:
     SmallVector<MmaAtomCall> mmaOpsToConvert;
 
     moduleOp->walk([&](CopyAtomCall op) {
-      auto srcTy = cast<fly::MemRefType>(op.getSrc().getType());
-      auto dstTy = cast<fly::MemRefType>(op.getDst().getType());
-      if (isEligibleToPromote(srcTy) || isEligibleToPromote(dstTy))
+      // A register-space pred needs promoting on its own account: a global ->
+      // shared copy has neither operand in registers, but leaving the pred
+      // behind strands a register pointer that the later rmem-to-vector-SSA
+      // pass cannot rewrite.
+      bool predEligible = op.getPred() && isEligibleToPromote(op.getPred().getType());
+      if (isEligibleToPromote(op.getSrc().getType()) ||
+          isEligibleToPromote(op.getDst().getType()) || predEligible)
         copyOpsToConvert.push_back(op);
     });
 
     moduleOp->walk([&](MmaAtomCall op) {
       auto dTy = cast<fly::MemRefType>(op.getD().getType());
-      auto aTy = cast<fly::MemRefType>(op.getA().getType());
-      auto bTy = cast<fly::MemRefType>(op.getB().getType());
       auto cTy = cast<fly::MemRefType>(op.getC().getType());
-      if (isEligibleToPromote(dTy) || isEligibleToPromote(aTy) || isEligibleToPromote(bTy) ||
-          isEligibleToPromote(cTy))
+      auto hasEligibleOperand = [](ValueRange operands) {
+        return llvm::any_of(operands, [](Value operand) {
+          return isEligibleToPromote(cast<fly::MemRefType>(operand.getType()));
+        });
+      };
+      if (isEligibleToPromote(dTy) || hasEligibleOperand(op.getA()) ||
+          hasEligibleOperand(op.getB()) || isEligibleToPromote(cTy))
         mmaOpsToConvert.push_back(op);
     });
 
     OpBuilder builder(moduleOp->getContext());
 
     for (CopyAtomCall copyOp : copyOpsToConvert) {
-      auto srcTy = cast<fly::MemRefType>(copyOp.getSrc().getType());
-      auto dstTy = cast<fly::MemRefType>(copyOp.getDst().getType());
-      bool srcEligible = isEligibleToPromote(srcTy);
-      bool dstEligible = isEligibleToPromote(dstTy);
+      auto srcTy = dyn_cast<fly::MemRefType>(copyOp.getSrc().getType());
+      auto dstTy = dyn_cast<fly::MemRefType>(copyOp.getDst().getType());
+      bool srcEligible = isEligibleToPromote(copyOp.getSrc().getType());
+      bool dstEligible = isEligibleToPromote(copyOp.getDst().getType());
 
       builder.setInsertionPoint(copyOp);
       Location loc = copyOp.getLoc();
 
       Value srcVal = copyOp.getSrc();
       if (srcEligible) {
-        Value srcIter = srcVal.getDefiningOp<MakeViewOp>().getIter();
+        Value srcIter = getIter(builder, loc, srcVal);
         srcVal = PtrLoadOp::create(builder, loc, RegMem2SSAType(srcTy, true), srcIter);
       }
 
@@ -86,14 +105,14 @@ public:
       if (pred) {
         auto predMemTy = cast<fly::MemRefType>(pred.getType());
         if (isEligibleToPromote(predMemTy)) {
-          Value predIter = pred.getDefiningOp<MakeViewOp>().getIter();
+          Value predIter = getIter(builder, loc, pred);
           pred = PtrLoadOp::create(builder, loc, RegMem2SSAType(predMemTy, true), predIter);
         }
       }
 
       if (dstEligible) {
         auto ssaTy = RegMem2SSAType(dstTy, true);
-        Value dstIter = copyOp.getDst().getDefiningOp<MakeViewOp>().getIter();
+        Value dstIter = getIter(builder, loc, copyOp.getDst());
         Value oldDst = pred ? PtrLoadOp::create(builder, loc, ssaTy, dstIter) : Value{};
         auto ssaOp =
             CopyAtomCallSSA::create(builder, loc, TypeRange{ssaTy}, copyOp.getCopyAtom(), srcVal,
@@ -108,38 +127,38 @@ public:
 
     for (MmaAtomCall mmaOp : mmaOpsToConvert) {
       auto dTy = cast<fly::MemRefType>(mmaOp.getD().getType());
-      auto aTy = cast<fly::MemRefType>(mmaOp.getA().getType());
-      auto bTy = cast<fly::MemRefType>(mmaOp.getB().getType());
       auto cTy = cast<fly::MemRefType>(mmaOp.getC().getType());
       bool dEligible = isEligibleToPromote(dTy);
-      bool aEligible = isEligibleToPromote(aTy);
-      bool bEligible = isEligibleToPromote(bTy);
       bool cEligible = isEligibleToPromote(cTy);
 
       builder.setInsertionPoint(mmaOp);
       Location loc = mmaOp.getLoc();
 
-      Value aVal = mmaOp.getA();
-      Value bVal = mmaOp.getB();
+      auto promoteGroup = [&](ValueRange operands) {
+        SmallVector<Value> values;
+        for (Value operand : operands) {
+          auto type = cast<fly::MemRefType>(operand.getType());
+          if (isEligibleToPromote(type)) {
+            Value iter = getIter(builder, loc, operand);
+            operand = PtrLoadOp::create(builder, loc, RegMem2SSAType(type, true), iter);
+          }
+          values.push_back(operand);
+        }
+        return values;
+      };
+      auto aVal = promoteGroup(mmaOp.getA());
+      auto bVal = promoteGroup(mmaOp.getB());
       Value cVal = mmaOp.getC();
 
-      if (aEligible) {
-        Value aIter = aVal.getDefiningOp<MakeViewOp>().getIter();
-        aVal = PtrLoadOp::create(builder, loc, RegMem2SSAType(aTy, true), aIter).getResult();
-      }
-      if (bEligible) {
-        Value bIter = bVal.getDefiningOp<MakeViewOp>().getIter();
-        bVal = PtrLoadOp::create(builder, loc, RegMem2SSAType(bTy, true), bIter).getResult();
-      }
       if (cEligible) {
-        Value cIter = cVal.getDefiningOp<MakeViewOp>().getIter();
+        Value cIter = getIter(builder, loc, cVal);
         cVal = PtrLoadOp::create(builder, loc, RegMem2SSAType(cTy, true), cIter).getResult();
       }
 
       if (dEligible) {
         auto ssaOp = MmaAtomCallSSA::create(builder, loc, TypeRange{RegMem2SSAType(dTy, true)},
                                             mmaOp.getMmaAtom(), /*d=*/nullptr, aVal, bVal, cVal);
-        Value dIter = mmaOp.getD().getDefiningOp<MakeViewOp>().getIter();
+        Value dIter = getIter(builder, loc, mmaOp.getD());
         PtrStoreOp::create(builder, loc, ssaOp.getResult(0), dIter);
       } else {
         MmaAtomCallSSA::create(builder, loc, TypeRange{}, mmaOp.getMmaAtom(), /*d=*/mmaOp.getD(),

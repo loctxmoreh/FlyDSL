@@ -21,11 +21,9 @@ import os
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
-from flydsl._mlir import ir
 from flydsl.compiler.kernel_function import CompilationContext
 from flydsl.expr import const_expr, gpu, range_constexpr, rocdl
 from flydsl.runtime.device import get_rocm_arch as get_hip_arch
-from flydsl.utils.smem_allocator import SmemAllocator
 from kernels.attention.flash_attn_utils import (
     GenericFlashAttnContext,
     GenericGemmHelper,
@@ -37,8 +35,9 @@ from kernels.attention.flash_attn_utils import (
     GenericStoreHelper,
     _make_flash_attn_generic_traits,
     _waitcnt_vm_n,
-    scf_if_dispatch,
+    daz_denormal_attr,
 )
+from kernels.common.kernels_common import dtype_to_elem_type
 
 
 def build_flash_attn_func_module_primary(
@@ -62,6 +61,7 @@ def build_flash_attn_func_module_primary(
     paged=False,
     kv_cache_layout="linear",
     skip_kv_pad_mask=None,
+    return_lse=False,
 ):
     """Build a generic f16/bf16 flash-attention launcher.
 
@@ -100,6 +100,7 @@ def build_flash_attn_func_module_primary(
             paged=paged,
             kv_cache_layout=kv_cache_layout,
             skip_kv_pad_mask=skip_kv_pad_mask,
+            return_lse=return_lse,
         )
         _launcher_m256 = build_flash_attn_func_module_primary(
             num_heads,
@@ -122,6 +123,7 @@ def build_flash_attn_func_module_primary(
             paged=paged,
             kv_cache_layout=kv_cache_layout,
             skip_kv_pad_mask=skip_kv_pad_mask,
+            return_lse=return_lse,
         )
         _bs_threshold = 2048 * num_heads if gpu_arch.startswith("gfx942") else 4096 * num_heads
 
@@ -207,6 +209,7 @@ def build_flash_attn_func_module_primary(
         unsafe_fp_math=unsafe_fp_math,
         sm_scale=sm_scale,
         skip_kv_pad_mask=skip_kv_pad_mask,
+        return_lse=return_lse,
     )
     _flash_attn_generic_cache_tag = traits.cache_tag
 
@@ -235,13 +238,11 @@ def build_flash_attn_func_module_primary(
     if sm_scale is None:
         sm_scale = 1.0 / host_math.sqrt(head_dim)
 
-    allocator = SmemAllocator(
-        None,
-        arch=gpu_arch,
-        global_sym_name=f"flash_attn_func_smem_{traits.PATH_TAG}",
-    )
-    lds_kv_offset = allocator._align(allocator.ptr, 16)
-    allocator.ptr = lds_kv_offset + traits.LDS_KV_TOTAL_SIZE * 2
+    _lds_elem_dtype = dtype_to_elem_type(traits.DTYPE_STR)
+
+    @fx.struct
+    class SharedStorage:
+        kv: fx.Array[_lds_elem_dtype, traits.LDS_KV_TOTAL_SIZE, 16]
 
     @flyc.kernel(known_block_size=[traits.BLOCK_SIZE, 1, 1])
     def flash_attn_generic_kernel(
@@ -249,6 +250,7 @@ def build_flash_attn_func_module_primary(
         K: fx.Tensor,
         V: fx.Tensor,
         O: fx.Tensor,  # noqa: E741
+        LSE: fx.Tensor,
         seq_len: fx.Int32,
         seq_len_kv: fx.Int32,
         CuSeqQ: fx.Tensor,
@@ -258,7 +260,7 @@ def build_flash_attn_func_module_primary(
     ):
         # Make shape/mode traits visible to the JIT cache key.
         _ = _flash_attn_generic_cache_tag
-        ctx = GenericFlashAttnContext(traits, K, V, seq_len, seq_len_kv, allocator, lds_kv_offset)
+        ctx = GenericFlashAttnContext(traits, K, V, seq_len, seq_len_kv)
         ctx.init_types_and_pointers()
         gemm_helper = GenericGemmHelper(ctx)
         softmax_helper = GenericSoftmaxHelper(ctx)
@@ -268,7 +270,7 @@ def build_flash_attn_func_module_primary(
         store_helper = GenericStoreHelper(ctx)
 
         ctx.init_sequence_indices()
-        ctx.init_lds_view()
+        ctx.init_lds_view(SharedStorage)
         ctx.init_thread_mapping()
         ctx.init_block_mapping()
         ctx.init_sequence_lengths(CuSeqQ, CuSeqKv)
@@ -281,8 +283,9 @@ def build_flash_attn_func_module_primary(
         if const_expr(traits.KV_VECTORIZED and traits.V_NOMAJOR_DMA):
             kv_gmem_to_lds.init_dma_nomajor()
 
-        # Per-batch Q/O descriptors, then K/V DMA resources when DMA is enabled.
-        ctx.init_descriptors(Q, O)
+        # Per-batch Q/O (and LSE when RETURN_LSE) descriptors, then K/V DMA
+        # resources when DMA is enabled.
+        ctx.init_descriptors(Q, O, LSE)
         if const_expr(traits.ENABLE_DMA):
             kv_gmem_to_lds.init_dma()
 
@@ -308,7 +311,7 @@ def build_flash_attn_func_module_primary(
         if const_expr(_use_dma_dbuf):
             init_args.append(fx.Index(0))
             kv_gmem_to_lds.coop_dma_k(fx.Index(0), buf_id=0)
-            rocdl.s_waitcnt(0)
+            fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
         if const_expr(_pipe_k):
             _k0_vecs = kv_gmem_to_lds.coop_load_k_global(fx.Index(0))
             for _kb in range_constexpr(traits.NUM_BATCHES_KV):
@@ -336,7 +339,7 @@ def build_flash_attn_func_module_primary(
                     else:
                         kv_gmem_to_lds.coop_load_k(pre_k_start, pre_k_slot)
                 if const_expr(traits.ENABLE_DMA):
-                    rocdl.s_waitcnt(0)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                 else:
                     rocdl.sched_group_barrier(rocdl.mask_vmem_rd, 1, 0)
                 gpu.barrier()
@@ -351,7 +354,7 @@ def build_flash_attn_func_module_primary(
                         _k_buf_id = _cur_buf_id
                     else:
                         _k_buf_id = fx.Index(1) - _cur_buf_id
-                    rocdl.s_waitcnt(0)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     gpu.barrier()
                     _next_k_buf_id = fx.Index(1) - _k_buf_id
                     if const_expr(kv_sub + 1 < traits.N_SUBTILES):
@@ -362,11 +365,9 @@ def build_flash_attn_func_module_primary(
                     else:
                         _next_kv = kv_block_start + fx.Index(traits.BLOCK_N_OUT)
                         _has_next = _next_kv < kv_upper
-
-                        def _prefetch_next_k():
-                            kv_gmem_to_lds.coop_dma_k(_next_kv, _next_k_buf_id)
-
-                        scf_if_dispatch(_has_next, _prefetch_next_k)
+                        _prefetch_next_k = kv_gmem_to_lds.coop_dma_k
+                        if _has_next:
+                            _prefetch_next_k(_next_kv, _next_k_buf_id)
                     rocdl.sched_barrier(0)
                     k_base = kv_gmem_to_lds.k_buf_base(_k_buf_id)
                 else:
@@ -383,7 +384,7 @@ def build_flash_attn_func_module_primary(
                         rocdl.sched_group_barrier(rocdl.mask_dswr, 1, 0)
                     elif const_expr(traits.ENABLE_GFX942_DMA):
                         kv_gmem_to_lds.coop_dma_k(kv_start, k_slot)
-                        rocdl.s_waitcnt(0)
+                        fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     else:
                         kv_gmem_to_lds.coop_load_k(kv_start, k_slot)
                     gpu.barrier()
@@ -452,12 +453,12 @@ def build_flash_attn_func_module_primary(
                     gpu.barrier()
                 elif const_expr(traits.ENABLE_DMA):
                     v_base = kv_gmem_to_lds.v_buf_base(0)
-                    rocdl.s_waitcnt(0)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     gpu.barrier()
                 elif const_expr(traits.KV_VECTORIZED and traits.V_NOMAJOR_DMA):
                     v_slot = 0
                     v_base = kv_gmem_to_lds.v_buf_base(v_slot)
-                    rocdl.s_waitcnt(0)
+                    fx.rocdl.s_waitcnt(vmcnt=0, lgkmcnt=0, expcnt=0)
                     gpu.barrier()
                 else:
                     v_slot = 0
@@ -512,6 +513,7 @@ def build_flash_attn_func_module_primary(
         K: fx.Tensor,
         V: fx.Tensor,
         O: fx.Tensor,  # noqa: E741
+        LSE: fx.Tensor,
         CuSeqQ: fx.Tensor,
         CuSeqKv: fx.Tensor,
         BlockTable: fx.Tensor,
@@ -521,11 +523,6 @@ def build_flash_attn_func_module_primary(
         seq_len_kv: fx.Int32,
         stream: fx.Stream = fx.Stream(None),
     ):
-        allocator.finalized = False
-        ctx = CompilationContext.get_current()
-        with ir.InsertionPoint(ctx.gpu_module_body):
-            allocator.finalize()
-
         bs_idx = fx.Index(batch_size)
         sl_idx = fx.Index(seq_len)
         num_q_tiles = (sl_idx + traits.BLOCK_M - 1) // traits.BLOCK_M
@@ -533,7 +530,6 @@ def build_flash_attn_func_module_primary(
 
         passthrough_entries = (
             [
-                ["denormal-fp-math-f32", "preserve-sign,preserve-sign"],
                 ["no-nans-fp-math", "true"],
                 ["unsafe-fp-math", "true"],
             ]
@@ -545,6 +541,7 @@ def build_flash_attn_func_module_primary(
             K,
             V,
             O,
+            LSE,
             seq_len,
             seq_len_kv,
             CuSeqQ,
@@ -559,6 +556,7 @@ def build_flash_attn_func_module_primary(
                     else None
                 ),
                 "passthrough": passthrough_entries,
+                "llvm.denormal_fpenv": (daz_denormal_attr() if const_expr(daz) else None),
             },
         ).launch(
             grid=(grid_x, 1, 1),
@@ -569,13 +567,9 @@ def build_flash_attn_func_module_primary(
     # Best MI355X FMHA numbers were measured with ROCm/llvm-project `felix/tune_fmha`;
     # other LLVM revisions usually leave a few percent of peak throughput on the table.
     _llvm_opts = {
-        "enable-post-misched": os.getenv("FLYDSL_LLVM_ENABLE_POST_MISChed", "0") == "1",
+        "enable-post-misched": os.getenv("FLYDSL_LLVM_ENABLE_POST_MISCHED", "0") == "1",
         "lsr-drop-solution": True,
     }
-    if gpu_arch.startswith("gfx942"):
-        _llvm_opts["amdgpu-expert-scheduling-mode"] = os.getenv("FLYDSL_LLVM_EXPERT_SCHED", "1") == "1"
-        if os.getenv("FLYDSL_LLVM_SCHEDULE_REGION", "0") == "1":
-            _llvm_opts["amdgpu-schedule-regions"] = True
     _fmha_compile_hints = {
         "fast_fp_math": fast_fp_math,
         "unsafe_fp_math": unsafe_fp_math,
@@ -595,6 +589,7 @@ def build_flash_attn_func_module_primary(
         block_table=None,
         block_table_stride=0,
         seq_len_kv=None,
+        lse=None,
         stream=None,
     ):
         # Dense/non-paged pass the output tensor as a placeholder for the unused
@@ -603,17 +598,43 @@ def build_flash_attn_func_module_primary(
         cq = cu_seqlens_q if cu_seqlens_q is not None else Out
         ck = cu_seqlens_kv if cu_seqlens_kv is not None else Out
         bt = block_table if block_table is not None else Out
+        # RETURN_LSE stores fp32 LSE, so Out is not a safe placeholder for a missing lse.
+        if return_lse and lse is None:
+            raise ValueError(
+                "flash_attn_generic was built with return_lse=True but no `lse` tensor was "
+                "provided; pass an fp32 [batch, num_heads, seq_len] LSE tensor."
+            )
+        ls = lse if lse is not None else Out
         skv = seq_len if seq_len_kv is None else seq_len_kv
         with CompilationContext.compile_hints(_fmha_compile_hints):
             return launch_flash_attn_generic(
-                Q, K, V, Out, cq, ck, bt, block_table_stride, batch_size, seq_len, skv, fx.Stream(stream)
+                Q, K, V, Out, ls, cq, ck, bt, block_table_stride, batch_size, seq_len, skv, fx.Stream(stream)
             )
 
-    def _compile(Q, K, V, Out, batch_size, seq_len, seq_len_kv=None, stream=None):
+    def _compile(Q, K, V, Out, batch_size, seq_len, seq_len_kv=None, lse=None, stream=None):
+        if return_lse and lse is None:
+            raise ValueError(
+                "flash_attn_generic was built with return_lse=True but no `lse` tensor was "
+                "provided; pass an fp32 [batch, num_heads, seq_len] LSE tensor."
+            )
+        ls = lse if lse is not None else Out
         skv = seq_len if seq_len_kv is None else seq_len_kv
         with CompilationContext.compile_hints(_fmha_compile_hints):
             return flyc.compile(
-                launch_flash_attn_generic, Q, K, V, Out, Out, Out, Out, 0, batch_size, seq_len, skv, fx.Stream(stream)
+                launch_flash_attn_generic,
+                Q,
+                K,
+                V,
+                Out,
+                ls,
+                Out,
+                Out,
+                Out,
+                0,
+                batch_size,
+                seq_len,
+                skv,
+                fx.Stream(stream),
             )
 
     _launch.compile = _compile
@@ -643,6 +664,7 @@ def build_flash_attn_func_module_primary(
             paged=paged,
             kv_cache_layout=kv_cache_layout,
             skip_kv_pad_mask=True,
+            return_lse=return_lse,
         )
         _launch_mask = build_flash_attn_func_module_primary(
             num_heads,
@@ -665,6 +687,7 @@ def build_flash_attn_func_module_primary(
             paged=paged,
             kv_cache_layout=kv_cache_layout,
             skip_kv_pad_mask=False,
+            return_lse=return_lse,
         )
 
         def _pad_dispatch(*args, **kwargs):

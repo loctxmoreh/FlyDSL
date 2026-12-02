@@ -35,6 +35,20 @@ def Fly_StatefulOpTypeInterface : TypeInterface<"StatefulOpTypeInterface"> {
       "::mlir::Value", "getDefaultState",
       (ins "::mlir::OpBuilder &":$builder, "::mlir::Location":$loc)>,
     InterfaceMethod<
+      "Build the initial state value for an atom materialized with `args`.",
+      "::mlir::Value", "getAtomState",
+      (ins "::mlir::OpBuilder &":$builder, "::mlir::Location":$loc,
+           "::mlir::ValueRange":$args),
+      /*methodBody=*/[{}],
+      /*defaultImplementation=*/[{
+        if (!args.empty()) {
+          ::mlir::emitError(loc) << "this atom takes no construction arguments, got "
+                                 << args.size();
+          return nullptr;
+        }
+        return $_type.getDefaultState(builder, loc);
+      }]>,
+    InterfaceMethod<
       "Insert the given value to a field of this stateful op. "
       "Returns the updated struct value after setting the field.",
       "::mlir::Value",
@@ -62,14 +76,56 @@ def Fly_MayStaticAttrInterface : AttrInterface<"MayStaticAttrInterface"> {
 }
 def Fly_MayStaticTypeInterface : TypeInterface<"MayStaticTypeInterface"> {
   let cppNamespace = "::mlir::fly";
-  let methods = !listconcat(Fly_MayStaticInterface.methods, [
+  let methods = Fly_MayStaticInterface.methods;
+}
+
+def Fly_GPUTargetInfoAttrInterface : AttrInterface<"GPUTargetInfoAttrInterface"> {
+  let cppNamespace = "::mlir::fly";
+  let description = [{
+    Hardware facts of a `gpu.module` target that Fly passes depend on. A backend
+    attaches it to its target attribute (e.g. `#rocdl.target`) as an external
+    model, so Fly reads them from the target the module is compiled for without
+    depending on the backend.
+  }];
+  let methods = [
     InterfaceMethod<
-      "Rebuild to a normal form op that produces a value of this static type. "
-      "Returns nullptr if the given value is already in normal form.",
-      "::mlir::Value", 
-      "rebuildStaticValue",
-      (ins "::mlir::OpBuilder &":$builder, "::mlir::Location":$loc, "::mlir::Value":$currentValue)>
-  ]);
+      "Return how much of `resource` one kernel may use, or std::nullopt when the target "
+      "does not know the resource, which is then not checked.",
+      "std::optional<int64_t>",
+      "getResourceLimit",
+      (ins "::mlir::Attribute":$resource)>
+  ];
+}
+
+def Fly_KernelResourceAttrInterface : AttrInterface<"KernelResourceAttrInterface"> {
+  let cppNamespace = "::mlir::fly";
+  let description = [{
+    Implemented by an attribute that names a hardware resource kernels use. As with
+    address spaces, resources every target may have are Fly attributes (e.g.
+    `#fly.kernel_resource<shared_memory>`), and a resource only some targets have is an
+    attribute of the backend dialect that defines it. Target-neutral passes only compare
+    and print resources; ops report how much they use through `ResourceUsageOpInterface`
+    and targets report limits through `GPUTargetInfoAttrInterface`.
+  }];
+  let methods = [
+    InterfaceMethod<"The unit an amount of the resource counts, e.g. \"bytes of shared memory\".",
+      "::llvm::StringRef", "getDescription", (ins)>
+  ];
+}
+
+def Fly_ResourceUsageOpInterface : OpInterface<"ResourceUsageOpInterface"> {
+  let cppNamespace = "::mlir::fly";
+  let description = [{
+    Implemented by an op that allocates a statically known amount of a kernel resource,
+    or frees such an allocation. An allocation is held from the op allocating it to the
+    op freeing it, named by the same handle, or to the end of the kernel; a resource
+    that is never freed, such as shared memory, has no op freeing it.
+  }];
+  let methods = [
+    InterfaceMethod<"Append the allocations and frees this op performs to `usage`.",
+      "void", "getResourceUsage",
+      (ins "::llvm::SmallVectorImpl<::mlir::fly::ResourceUsage> &":$usage)>
+  ];
 }
 
 def Fly_CopyOpTypeInterface : TypeInterface<"CopyOpTypeInterface"> {
@@ -119,7 +175,8 @@ def Fly_CopyOpTypeInterface : TypeInterface<"CopyOpTypeInterface"> {
            "::mlir::Value":$src,
            "::mlir::Value":$dst)>,
     InterfaceMethod<
-      "Emit SSA-form predicated copy: reads src under predicate, returns vector result.",
+      "Emit SSA-form predicated copy with a scalar i1 predicate (normalized by lowering); "
+      "reads src under predicate and returns a result when resultTy is present.",
       "::mlir::FailureOr<::mlir::Value>",
       "emitAtomCallSSA",
       (ins "::mlir::OpBuilder &":$builder,
@@ -156,13 +213,13 @@ def Fly_MmaOpTypeInterface : TypeInterface<"MmaOpTypeInterface"> {
            "::mlir::Location":$loc,
            "::mlir::Type":$mmaAtomTy,
            "::mlir::Type":$dMemTy,
-           "::mlir::Type":$aMemTy,
-           "::mlir::Type":$bMemTy,
+           "::mlir::TypeRange":$aMemTy,
+           "::mlir::TypeRange":$bMemTy,
            "::mlir::Type":$cMemTy,
            "::mlir::Value":$atomVal,
            "::mlir::Value":$d,
-           "::mlir::Value":$a,
-           "::mlir::Value":$b,
+           "::mlir::ValueRange":$a,
+           "::mlir::ValueRange":$b,
            "::mlir::Value":$c)>,
     InterfaceMethod<"", "::mlir::FailureOr<::mlir::Value>", "emitAtomCallSSA",
       (ins "::mlir::OpBuilder &":$builder,
@@ -170,13 +227,13 @@ def Fly_MmaOpTypeInterface : TypeInterface<"MmaOpTypeInterface"> {
            "::mlir::Type":$resultTy,
            "::mlir::Type":$mmaAtomTy,
            "::mlir::Type":$dTy,
-           "::mlir::Type":$aTy,
-           "::mlir::Type":$bTy,
+           "::mlir::TypeRange":$aTy,
+           "::mlir::TypeRange":$bTy,
            "::mlir::Type":$cTy,
            "::mlir::Value":$atomVal,
            "::mlir::Value":$d,
-           "::mlir::Value":$a,
-           "::mlir::Value":$b,
+           "::mlir::ValueRange":$a,
+           "::mlir::ValueRange":$b,
            "::mlir::Value":$c)>
   ];
 }

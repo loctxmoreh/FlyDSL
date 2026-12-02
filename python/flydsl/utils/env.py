@@ -216,6 +216,14 @@ class EnvManager(metaclass=EnvManagerMeta):
         return self.help()
 
 
+class AutotuneEnvManager(EnvManager):
+    """Autotuning options (``FLYDSL_AUTOTUNE_*`` environment variables)."""
+
+    env_prefix = "AUTOTUNE"
+
+    config_dir = OptStr("", description="Directory for offline config artifacts; empty disables artifacts")
+
+
 class CompileEnvManager(EnvManager):
     """Compile-time options (``FLYDSL_COMPILE_*`` environment variables)."""
 
@@ -227,9 +235,15 @@ class CompileEnvManager(EnvManager):
         env_var="COMPILE_ONLY",
         description="Only compile without execution, useful for verifying compilation without a GPU",
     )
-    arch = OptStr("", env_var="ARCH", description="Override target GPU architecture (e.g. gfx942, gfx950)")
     backend = OptStr("rocm", description="GPU compile backend id (e.g. rocm)")
     llvm_dir = OptStr("", description="External LLVM/MLIR install prefix for final code generation")
+    rocm_path = OptStr(
+        "",
+        description=(
+            "ROCm toolkit root supplying AMDGCN device bitcode (<root>/amdgcn/bitcode). "
+            "Overrides the bitcode bundled with FlyDSL and the ROCM_PATH/ROCM_ROOT/ROCM_HOME variables"
+        ),
+    )
 
 
 class DebugEnvManager(EnvManager):
@@ -237,7 +251,7 @@ class DebugEnvManager(EnvManager):
 
     env_prefix = "DEBUG"
 
-    dump_asm = OptBool(False, description="Dump ASM to file")
+    dump_asm = OptBool(False, description="Dump only the final ISA to file (FLYDSL_DUMP_IR without the IR stages)")
     dump_ir = OptBool(False, env_var="FLYDSL_DUMP_IR", description="Dump IR to file")
     dump_dir = OptStr(
         str(Path.home() / ".flydsl" / "debug"), env_var="FLYDSL_DUMP_DIR", description="Directory for dumping IR"
@@ -292,12 +306,34 @@ class RuntimeEnvManager(EnvManager):
     )
 
 
+class KtraceEnvManager(EnvManager):
+
+    env_prefix = "KTRACE"
+
+    enable = OptBool(False, description="Emit in-kernel wave tracing instrumentation (gfx942/gfx950)")
+    buffer_bytes = OptInt(
+        64 << 20,
+        min_value=1 << 12,
+        max_value=1 << 31,
+        description="Device trace buffer size in bytes; a run that needs more is rejected, not truncated",
+    )
+    blocks = OptStr(
+        "",
+        description="Restrict recording to 'x,y,z' or 'xcc:N'; empty records every workgroup",
+    )
+    dump_dir = OptStr("", description="Directory for trace output; empty writes to the working directory")
+
+
+autotune = AutotuneEnvManager()
 compile = CompileEnvManager()
 debug = DebugEnvManager()
+ktrace = KtraceEnvManager()
 runtime = RuntimeEnvManager()
 
 __all__ = [
+    "autotune",
     "compile",
     "debug",
+    "ktrace",
     "runtime",
 ]

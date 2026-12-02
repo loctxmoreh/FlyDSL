@@ -236,8 +236,11 @@ FailureOr<Value> CopyOpGFX1250TDMType::emitAtomCallSSA(OpBuilder &builder, Locat
                                                        Type srcTyArg, Type dstTyArg, Type predTyArg,
                                                        Value atomVal, Value src, Value dst,
                                                        Value pred) const {
-  if (failed(emitAtomCall(builder, loc, copyAtomTyArg, srcTyArg, dstTyArg, predTyArg, atomVal, src,
-                          dst, pred)))
+  // src/dst remain in memory; the SSA predicate controls instruction issue.
+  OpBuilder::InsertionGuard guard(builder);
+  auto ifOp = scf::IfOp::create(builder, loc, TypeRange{}, pred, /*withElse=*/false);
+  builder.setInsertionPointToStart(&ifOp.getThenRegion().front());
+  if (failed(emitAtomCall(builder, loc, copyAtomTyArg, srcTyArg, dstTyArg, atomVal, src, dst)))
     return failure();
   return Value{};
 }
@@ -277,7 +280,7 @@ LogicalResult CopyOpGFX1250TDMType::emitAtomCall(OpBuilder &builder, Location lo
 
   SmallVector<int32_t> tileShape(rank);
   for (int32_t i = 0; i < rank; ++i)
-    tileShape[i] = layout.getShape().at(i).getLeafAsInt().getValue();
+    tileShape[i] = layout.getShape().at(i).getLeaf().getValue();
   bool hasStaticStride = layout.isStaticStride();
 
   int32_t elemBits = glbMemTy.getElemTy().getIntOrFloatBitWidth();
@@ -315,7 +318,7 @@ LogicalResult CopyOpGFX1250TDMType::emitAtomCall(OpBuilder &builder, Location lo
   for (int32_t i = 0; i < rank - 1; ++i) {
     Value st = slotField(kStrideSlot0 + i);
     if (hasStaticStride) {
-      int64_t s = layout.getStride().at(i).getLeafAsInt().getValue();
+      int64_t s = layout.getStride().at(i).getLeaf().getValue();
       Value unset =
           arith::CmpIOp::create(builder, loc, arith::CmpIPredicate::eq, st,
                                 arith::ConstantIntOp::create(builder, loc, kOuterStrideUnset, 64));
@@ -503,7 +506,7 @@ LogicalResult CopyOpGFX1250TDMType::emitAtomCall(OpBuilder &builder, Location lo
       vector::FromElementsOp::create(builder, loc, VectorType::get({8}, builder.getI32Type()),
                                      ValueRange{zero, zero, zero, zero, zero, zero, zero, zero});
 
-  uint32_t cachePolicy = static_cast<uint32_t>(getCacheModifier());
+  auto cachePolicy = builder.getI32IntegerAttr(static_cast<int32_t>(getCacheModifier()));
   ArrayAttr noAliasScopes;
   if (isLoad)
     ROCDL::TensorLoadToLDSOp::create(builder, loc, dgroup0, dgroup1, dg2, dg3, dg4, cachePolicy,
