@@ -156,7 +156,17 @@ def _pack_states(slots, exemplar):
     return construct_from_ir_values(type(exemplar), exemplar, list(slots))
 
 
-def _collect_assigned_vars(body_stmts, active_symbols, orelse_stmts=None, test_expr=None):
+def _collect_assigned_vars(body_stmts, active_symbols, orelse_stmts=None, test_expr=None, split=False):
+    """Collect the names a control-flow region needs carried as SSA state.
+
+    Returns ``write_args + invoked_args``, or with ``split=True`` the two lists separately.
+
+    ``write_args`` are names assigned in the region and *must* be carried. ``invoked_args`` are only
+    method-call receivers (``obj.m()``): speculative candidates, included because a DSL object backed
+    by an SSA value can be mutated through a method. Kernel-invariant Python objects (``TiledCopy`` /
+    ``ThrCopy``, copy/mma atoms, layouts) also land here; those are captured constants that must pass
+    through untouched rather than become iter-args (see ``optional_names`` in ``scf_for_dispatch``).
+    """
     write_args = []
     invoked_args = []
 
@@ -222,6 +232,8 @@ def _collect_assigned_vars(body_stmts, active_symbols, orelse_stmts=None, test_e
     invoked_args = [name for name in invoked_args if name not in write_args]
     write_args = [name for name in write_args if in_active_symbols(name)]
     invoked_args = [name for name in invoked_args if in_active_symbols(name)]
+    if split:
+        return write_args, invoked_args
     return write_args + invoked_args
 
 
@@ -1209,7 +1221,11 @@ class InsertEmptyYieldForSCFFor(Transformer):
         start_val = InsertEmptyYieldForSCFFor._to_index(start)
         stop_val = InsertEmptyYieldForSCFFor._to_index(stop)
         step_val = InsertEmptyYieldForSCFFor._to_index(step)
-        if init is not None:
+        # NOTE: an empty `init` carries no loop state, so yield the bare induction variable (same
+        # shape as the no-init form). Yielding `(iv, [])` instead would silently bind the whole
+        # tuple to a single loop target and only surface much later as a profile mismatch deep
+        # inside the body.
+        if init:
             init = [as_ir_value(v) for v in init]
             loc = capture_user_location()
             for_op = scf.ForOp(start_val, stop_val, step_val, init, loc=loc)
@@ -1226,8 +1242,32 @@ class InsertEmptyYieldForSCFFor(Transformer):
                 yield for_op.induction_variable
 
     @staticmethod
+    def _is_carryable(value):
+        """True when ``value`` survives the carried-state round trip as loop iter_args.
+
+        Objects that are MLIR-backed but cannot be rebuilt from SSA values alone (``ThrCopy`` and
+        ``ThrMma`` carry a Python-side thread index) fail it. They are kernel-invariant, so the caller
+        passes them through as captured constants instead of promoting them to iter_args.
+        """
+        try:
+            exemplar = [_promote(value)]
+            _pack_states(extract_to_ir_values(exemplar), exemplar)
+        except Exception:
+            return False
+        return True
+
+    @staticmethod
     def scf_for_dispatch(
-        start, stop, step, body_fn, *, result_names=(), result_values=(), unroll=-1, unroll_full=False
+        start,
+        stop,
+        step,
+        body_fn,
+        *,
+        result_names=(),
+        result_values=(),
+        optional_names=(),
+        unroll=-1,
+        unroll_full=False,
     ):
         # as_ir_value drops the DSL type, so record which bounds are unsigned first.
         unsigned = [isinstance(x, Numeric) and x.signed is False for x in (start, stop, step)]
@@ -1257,9 +1297,26 @@ class InsertEmptyYieldForSCFFor(Transformer):
                 bounds[i] = extend(loop_ty, val, loc=capture_user_location()).result
         start_val, stop_val, step_val = bounds
 
-        result_names = tuple(result_names)
-        result_values = tuple(result_values)
+        all_names = tuple(result_names)
+        all_values = tuple(result_values)
+
+        # Speculative candidates (method-call receivers, never assigned in the body) that cannot
+        # round-trip through an iter_arg are kernel-invariant captures: keep them out of the loop
+        # signature and hand the body the original object. Anything else stays loop-carried.
+        pass_through = {
+            name
+            for name, value in zip(all_names, all_values)
+            if name in set(optional_names) and not InsertEmptyYieldForSCFFor._is_carryable(value)
+        }
+        result_names = tuple(n for n in all_names if n not in pass_through)
+        result_values = tuple(v for n, v in zip(all_names, all_values) if n not in pass_through)
         result_map = {name: value for name, value in zip(result_names, result_values)}
+
+        def _call_body(iv, carried):
+            """Invoke the body with every candidate in its original slot."""
+            carried_by_name = dict(zip(result_names, carried))
+            args = [carried_by_name[n] if n in carried_by_name else v for n, v in zip(all_names, all_values)]
+            return body_fn(iv, result_names, *args)
 
         none_vars = [name for name, value in zip(result_names, result_values) if as_ir_value(value) is None]
         if none_vars:
@@ -1278,9 +1335,9 @@ class InsertEmptyYieldForSCFFor(Transformer):
             _locate_block_args(for_op.body, loc)
             with ir.InsertionPoint(for_op.body):
                 iv = for_op.induction_variable
-                _reject_region_return(body_fn(iv, result_names), *InsertEmptyYieldForSCFFor._DYNAMIC_FOR_RETURN)
+                _reject_region_return(_call_body(iv, []), *InsertEmptyYieldForSCFFor._DYNAMIC_FOR_RETURN)
                 scf.YieldOp([], loc=capture_user_location())
-            return ReplaceIfWithDispatch._pack_named_values(result_names, result_values)
+            return ReplaceIfWithDispatch._pack_named_values(all_names, all_values)
 
         # Unpack carried states to flat iter_args; `exemplar` re-packs body +
         # results. scf.for infers its result types from iter_args, so the flat
@@ -1297,7 +1354,7 @@ class InsertEmptyYieldForSCFFor(Transformer):
             # pack the flat inner_iter_args back into each name's container shape
             inner_args = _pack_states(for_op.inner_iter_args, exemplar)
 
-            body_result = body_fn(iv, result_names, *inner_args)
+            body_result = _call_body(iv, inner_args)
             _reject_region_return(body_result, *InsertEmptyYieldForSCFFor._DYNAMIC_FOR_RETURN)
 
             body_values = ReplaceIfWithDispatch._normalize_branch_result(
@@ -1308,8 +1365,9 @@ class InsertEmptyYieldForSCFFor(Transformer):
                 loc=capture_user_location(),
             )
 
-        final_values = _pack_states(for_op.results, exemplar)
-        return ReplaceIfWithDispatch._pack_named_values(result_names, final_values)
+        final_by_name = dict(zip(result_names, _pack_states(for_op.results, exemplar)))
+        all_final = [final_by_name[n] if n in final_by_name else v for n, v in zip(all_names, all_values)]
+        return ReplaceIfWithDispatch._pack_named_values(all_names, all_final)
 
     @classmethod
     def rewrite_globals(cls):
@@ -1410,8 +1468,9 @@ class InsertEmptyYieldForSCFFor(Transformer):
             )
             active_symbols_before_for = list(active_symbols_before_for) + [{loop_carried_var_name}]
 
-        result_names = _collect_assigned_vars(node.body, active_symbols_before_for)
-        result_names = [n for n in result_names if n != iv_name]
+        write_names, invoked_names = _collect_assigned_vars(node.body, active_symbols_before_for, split=True)
+        result_names = [n for n in write_names + invoked_names if n != iv_name]
+        optional_names = [n for n in invoked_names if n != iv_name]
 
         body_name = f"__for_body_{uid}"
         fn_args = (
@@ -1467,6 +1526,13 @@ class InsertEmptyYieldForSCFFor(Transformer):
                         arg="result_values",
                         value=ast.Tuple(
                             elts=[_state_value_expr(v) for v in result_names],
+                            ctx=ast.Load(),
+                        ),
+                    ),
+                    ast.keyword(
+                        arg="optional_names",
+                        value=ast.Tuple(
+                            elts=[ast.Constant(value=v) for v in optional_names],
                             ctx=ast.Load(),
                         ),
                     ),

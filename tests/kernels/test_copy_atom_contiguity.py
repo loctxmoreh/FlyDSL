@@ -72,7 +72,7 @@ def gemm_kernel(
         fx.gemm(mma_atom, frag_C, frag_X, frag_W, frag_C)
 
     frag_C_f16 = fx.make_fragment_like(frag_C, fx.Float16.ir_type)
-    frag_C_f16.store(fx.arith.trunc_f(fx.T.VectorType.get([fx.size(frag_C.shape).unpack()], fx.T.f16()), frag_C.load()))
+    frag_C_f16.store(fx.arith.trunc_f(fx.T.vec(fx.size(frag_C.shape).unpack(), fx.T.f16), frag_C.load()))
     fx.copy(c_atom, thr_copy_Y.retile(frag_C_f16), thr_copy_Y.partition_S(gY), pred=None)
 
 
