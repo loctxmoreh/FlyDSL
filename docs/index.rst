@@ -15,6 +15,7 @@ to GPU/ROCDL.
    :caption: Getting Started
 
    installation
+   dev_environment_setup
    quickstart
 
 .. toctree::
