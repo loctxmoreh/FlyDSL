@@ -47,7 +47,7 @@ itself compiles and runs correctly on gfx90a.
 
 ## Memory model: what scopes and orderings mean on gfx90a
 
-`fx.atomic_*` and `fx.fence` take `scope=` and `ordering=`. On CDNA2 they map as follows.
+The scalar atomics in `flydsl.expr.rocdl.atomic` (imported as `rocdl_atomic`) and `fx.atomic_load` / `_store` / `fence` take `scope=` and `ordering=`. On CDNA2 they map as follows.
 
 | `scope=` | LLVM sync scope | gfx90a effect |
 |---|---|---|
@@ -89,7 +89,7 @@ running = fx.Int32(1)
 while running == 1:
     claimed = fx.Int32(0)
     if lane == 0:                                    # divergent claim
-        claimed = fx.atomic_add(cursors, 0, 1)
+        claimed = rocdl_atomic.atomic_add(cursors, 0, 1)
     slot = fx.wave_broadcast(claimed, src_lane=0)
     if slot >= ntasks:
         running = fx.Int32(0)                        # exit flag set inside an scf.if
@@ -113,7 +113,7 @@ Two rules make it robust:
 
    ```python
    inc = fx.Int32(fx.arith.select(lane == 0, fx.Int32(1), fx.Int32(0)))
-   claimed = fx.atomic_add(cursors, 0, inc, scope="device")
+   claimed = rocdl_atomic.atomic_add(cursors, 0, inc, scope="device")
    slot = fx.wave_broadcast(claimed, src_lane=0)
    ```
 

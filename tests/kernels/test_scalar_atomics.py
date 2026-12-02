@@ -16,6 +16,7 @@ import pytest
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr.rocdl import atomic as rocdl_atomic
 from flydsl.runtime.device import get_rocm_arch
 
 try:
@@ -36,7 +37,7 @@ _NO_SYS_SCOPE = (get_rocm_arch() or "").startswith(("gfx90a", "gfx908", "gfx906"
 @flyc.kernel
 def ticket_kernel(counter: fx.Tensor, out: fx.Tensor, block_dim: fx.Constexpr[int]):
     gid = fx.block_idx.x * block_dim + fx.thread_idx.x
-    old = fx.atomic_add(counter, 0, 1, scope="device")
+    old = rocdl_atomic.atomic_add(counter, 0, 1, scope="device")
     fx.atomic_store(out, gid, old, scope="device")
 
 
@@ -73,7 +74,7 @@ def lock_kernel(lock: fx.Tensor, count: fx.Tensor):
     if tid == 0:
         acquired = fx.Int32(0)
         while acquired == 0:
-            _old, ok = fx.atomic_cas(lock, 0, 0, 1, ordering="acquire")
+            _old, ok = rocdl_atomic.atomic_cas(lock, 0, 0, 1, ordering="acquire")
             acquired = fx.Int32(fx.arith.select(ok, fx.Int32(1), fx.Int32(0)))
         # Critical section: a plain read-modify-write that is only correct under
         # mutual exclusion.
@@ -119,7 +120,7 @@ def test_wave_broadcast_reaches_every_lane(src_lane):
 
 @flyc.kernel
 def bad_scope_kernel(counter: fx.Tensor):
-    fx.atomic_add(counter, 0, 1, scope="sys")
+    rocdl_atomic.atomic_add(counter, 0, 1, scope="sys")
 
 
 @flyc.jit
@@ -189,7 +190,7 @@ def handoff_kernel(
             fx.fence(ordering="acquire")
         for i in range(fx.Int32(n_iter)):
             if payload[i * block_dim + tid] != MAGIC:
-                fx.atomic_add(bad, 0, 1)
+                rocdl_atomic.atomic_add(bad, 0, 1)
 
 
 @flyc.jit
@@ -222,7 +223,7 @@ def test_cross_workgroup_release_acquire_never_sees_a_stale_payload(mode):
 
 @flyc.kernel
 def rank2_kernel(counter: fx.Tensor):
-    fx.atomic_add(counter, 0, 1)
+    rocdl_atomic.atomic_add(counter, 0, 1)
 
 
 @flyc.jit

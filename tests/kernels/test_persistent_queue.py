@@ -26,6 +26,7 @@ import pytest
 
 import flydsl.compiler as flyc
 import flydsl.expr as fx
+from flydsl.expr.rocdl import atomic as rocdl_atomic
 
 try:
     import torch
@@ -67,7 +68,7 @@ def queue_kernel(
         # into a nest whose inner level re-runs the body *without* re-running the
         # claim, and the kernel hangs. See docs/gfx90a_triage.md.
         inc = fx.Int32(fx.arith.select(lane == 0, fx.Int32(1), fx.Int32(0)))
-        claimed = fx.atomic_add(cursors, 0, inc, scope="device")
+        claimed = rocdl_atomic.atomic_add(cursors, 0, inc, scope="device")
         slot = fx.wave_broadcast(claimed, src_lane=0)
 
         # NOTE: same reason -- the loop's exit flag is a select, not an assignment
@@ -86,16 +87,16 @@ def queue_kernel(
 
             if task == STUCK:
                 if lane == 0:
-                    fx.atomic_add(stuck, 0, 1, scope="device")
+                    rocdl_atomic.atomic_add(stuck, 0, 1, scope="device")
             else:
                 if lane == 0:
-                    fx.atomic_add(visited, task, 1, scope="device")
+                    rocdl_atomic.atomic_add(visited, task, 1, scope="device")
                     nxt_base = (task // width + 1) * width
                     if nxt_base < ntasks:
                         for j in range(fx.Int32(width)):
                             s = nxt_base + j
-                            if fx.atomic_sub(dep, s, 1, ordering="acq_rel") == 1:
-                                pos = fx.atomic_add(cursors, 1, 1, scope="device")
+                            if rocdl_atomic.atomic_sub(dep, s, 1, ordering="acq_rel") == 1:
+                                pos = rocdl_atomic.atomic_add(cursors, 1, 1, scope="device")
                                 fx.atomic_store(ring, pos, s, ordering="release")
 
 

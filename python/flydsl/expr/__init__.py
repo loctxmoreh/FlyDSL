@@ -29,18 +29,12 @@ _BACKEND_MODULES = {
 # Target-specific functions re-exported at the top level for convenience. Kept
 # lazy so `import flydsl.expr` still succeeds without the FlyROCDL bindings
 # (enforced by tests/unit/test_expr_optional_rocdl.py).
+# NOTE: upstream owns fx.atomic_{add,sub,and,or,xor,max,min,xchg,cas} (pointer-based LLVM atomics,
+# #1100). The fork's index-based versions of those nine live in flydsl.expr.rocdl.atomic; import
+# them from there (`from flydsl.expr.rocdl import atomic`). The names below do not collide.
 _LAZY_ATTRS = {
-    "atomic_add": ".rocdl.atomic",
-    "atomic_sub": ".rocdl.atomic",
-    "atomic_and": ".rocdl.atomic",
-    "atomic_or": ".rocdl.atomic",
-    "atomic_xor": ".rocdl.atomic",
-    "atomic_max": ".rocdl.atomic",
-    "atomic_min": ".rocdl.atomic",
     "atomic_umax": ".rocdl.atomic",
     "atomic_umin": ".rocdl.atomic",
-    "atomic_xchg": ".rocdl.atomic",
-    "atomic_cas": ".rocdl.atomic",
     "atomic_load": ".rocdl.atomic",
     "atomic_store": ".rocdl.atomic",
     "fence": ".rocdl.atomic",

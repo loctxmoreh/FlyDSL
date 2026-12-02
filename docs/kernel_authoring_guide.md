@@ -651,15 +651,19 @@ flag protocols, persistent/megakernel schedulers — `fx` exposes scalar integer
 atomics that **return the pre-op value**:
 
 ```python
+# `fx.atomic_add` / `_sub` / `_and` / `_or` / `_xor` / `_max` / `_min` / `_xchg` / `_cas` are
+# upstream's pointer-based LLVM atomics. The index-based versions below live in a submodule.
+from flydsl.expr.rocdl import atomic as rocdl_atomic
+
 # All take (tensor_or_pointer, index, ...) plus scope= and ordering=.
-old = fx.atomic_add(counter, 0, 1, scope="device")            # ticket / cursor
-old = fx.atomic_sub(dep, task, 1, ordering="acq_rel")         # dependency retire
-old, ok = fx.atomic_cas(lock, 0, 0, 1, ordering="acquire")    # lock acquire
+old = rocdl_atomic.atomic_add(counter, 0, 1, scope="device")            # ticket / cursor
+old = rocdl_atomic.atomic_sub(dep, task, 1, ordering="acq_rel")         # dependency retire
+old, ok = rocdl_atomic.atomic_cas(lock, 0, 0, 1, ordering="acquire")    # lock acquire
 v = fx.atomic_load(flag, 0, ordering="acquire")               # spin-acquire
 fx.atomic_store(flag, 0, 1, ordering="release")               # publish
 fx.fence(scope="device", ordering="release")                  # order plain accesses
 
-# Also: atomic_and / _or / _xor / _max / _min / _umax / _umin / _xchg.
+# Also: rocdl_atomic.atomic_and / _or / _xor / _max / _min / _xchg, and fx.atomic_umax / _umin.
 # Element type must be i32 or i64.
 
 # Broadcast a wave leader's value to every lane (readlane, so it is the *named*
