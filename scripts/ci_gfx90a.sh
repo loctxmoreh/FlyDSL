@@ -24,8 +24,10 @@ cd "${REPO_ROOT}"
 # ── Environment ────────────────────────────────────────────────────────────
 # Repo root on PYTHONPATH so examples can import kernels.* / tests.* directly
 # (pytest adds rootdir automatically; a bare `python3 examples/x.py` does not).
-# flydsl itself still resolves via the editable install (python/flydsl).
-export PYTHONPATH="${REPO_ROOT}:${PYTHONPATH:-}"
+# build-fly/python_packages goes first: the editable install resolves `flydsl` to
+# python/flydsl, which has no embedded `_mlir` bindings, so a child process (tests that
+# spawn `python -c ...`) would fail with "No module named 'flydsl._mlir'" without it.
+export PYTHONPATH="${REPO_ROOT}/build-fly/python_packages:${REPO_ROOT}:${PYTHONPATH:-}"
 export LD_LIBRARY_PATH="${REPO_ROOT}/build-fly/python_packages/flydsl/_mlir/_mlir_libs:${LD_LIBRARY_PATH:-}"
 export TMPDIR="${TMPDIR:-/remote/vast0/loctran/tmp}"
 export FLYDSL_RUN_QUANT=1
