@@ -27,7 +27,7 @@ filesystem has space**, before building anything.
 ```bash
 cat /opt/rocm/.info/version                 # ROCm version
 rocminfo | grep -m1 -A1 'Name:.*gfx'         # GPU arch (gfx90a on MI250)
-python3 --version                            # need 3.10+
+python3 --version                            # need 3.10+ (this guide uses 3.12)
 nproc; free -g                               # parallelism / RAM budget
 df -h /                                       # <-- watch the root partition
 ```
@@ -53,7 +53,7 @@ Python so the compiled MLIR bindings match the interpreter you run at test time:
 
 ```bash
 cd /path/to/FlyDSL
-uv venv --python 3.10 .venv
+uv venv --python 3.12 .venv
 source .venv/bin/activate
 ```
 
