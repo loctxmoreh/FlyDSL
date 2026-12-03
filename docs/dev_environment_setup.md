@@ -111,9 +111,9 @@ watch -n30 'df -BG --output=avail / | tail -1'
 
 ## 5. Build LLVM/MLIR (~30 min)
 
-FlyDSL pins an exact upstream LLVM commit (`thirdparty/llvm-hash.txt`) and needs MLIR
+FlyDSL pins an exact upstream LLVM commit (`upstream.llvm_hash` in `thirdparty/llvm-build-info.json`) and needs MLIR
 built **with nanobind Python bindings**. The ROCm-shipped compiler at `/opt/rocm/llvm`
-**cannot** be reused — it ships no MLIR (`lib/cmake/mlir`, headers, bindings are all
+**cannot** be reused — it ships no MLIR (`lib/cmake/mlir`, headers, bindings are all <!-- api-check: ignore -->
 absent) and is AMD's fork at a different commit.
 
 ```bash
