@@ -7,7 +7,7 @@ Snapshot of the full test triage on gfx90a, validating the `gfx90a` fork trunk. 
 (runs on an MI250 — the remote repo has no gfx90a CI runner). The gate asserts **pass/skip only**:
 zero core dumps, pytest exit 0.
 
-**Last validated:** 2026-07-25 on **upstream 0.3.0**, ROCm 7.2.2 / torch 2.10+rocm7.0,
+**Last validated:** 2026-12-03 on **upstream 0.5.4**, ROCm 7.2.2 / torch 2.10+rocm7.0,
 MI250 `gfx90a`.
 
 ## Summary
@@ -15,20 +15,28 @@ MI250 `gfx90a`.
 | Suite | Passed | Skipped | Failed | Crashes |
 |---|---:|---:|---:|---:|
 | examples 01–05 | 5 | 0 | 0 | 0 |
-| `tests/kernels` + `tests/unit` + `tests/system` + `tests/language` (¬large/¬bench/¬multi_gpu) | 1323 | 2009 | 0 | 0 |
-| **total** | **1328** | **2009** | **0** | **0** |
+| `tests/kernels` + `tests/unit` + `tests/system` + `tests/language` (¬large/¬bench/¬multi_gpu) | 3490 | 2236 | 0 | 0 |
+| **total** | **3495** | **2236** | **0** | **0** |
 
-Plus 38/38 `tests/mlir` FileCheck tests. (The skip count fell from 2293 as 0.3.0 replaced
-several heavily-parametrized gfx1250/FP8 suites with narrower ones.)
+Plus 70/70 `tests/mlir` FileCheck files (79 RUN lines). (Counts rose from 1328 / 2009 at 0.3.0
+as upstream grew its suites; the largest skip groups are gfx950 / gfx1250 suites that self-skip,
+e.g. flash-attention 928 and gfx1250 FP8/FP4 GEMM 517.)
 
 ## Why things skip (categorized — none are silent miscompiles)
 
 Every skip/fail-fast names gfx90a and the missing feature. Main categories:
 
 - **FP8 GEMM / MoE / attention** — no FP8 MFMA on gfx90a (CDNA3+); kernels raise, tests skip.
+- **MoE (all dtypes) and paged-attention decode** — since 0.5.4 the MoE 2-stage kernels target
+  gfx94*/gfx95* only, and `test_pa.py` / `test_moe_gemm.py` skip at module level elsewhere. The
+  fork's f16/bf16 MoE on gfx90a did not survive the sync (see Status).
+- **gfx950-only suites** — flash-attention (`DUALWAVE_SWP`), conv3d BF16/FP8 (`mfma_f32_16x16x32_bf16`,
+  16x16x128 FP8 MFMA), MXFP8 8-wave GEMM, async-copy / tile_n=32 preshuffle paths.
+- **ktrace** — needs gfx942 or gfx950.
 - **FP4 / MX-scaled / CDNA4 transpose** (`ds_read_tr*`, scaled MFMA) — CDNA4-only (gfx950).
-- **bf16 split-K HGEMM (SPLIT_K>1) & bf16-output MoE** — no packed bf16 atomic (`pk_add_bf16`) on
-  gfx90a (gfx942+). f16 split-K and bf16 SPLIT_K=1 work; only the bf16 atomic path fail-fasts.
+- **Packed bf16 atomics** (`pk_add_bf16`) — gfx942+. Upstream 0.5.4 removed the split-K HGEMM
+  kernels (`hgemm_splitk`, `splitk_hgemm`, `small_m_hgemm`) the fork's f16 split-K port was built on,
+  so that port is gone too; the atomic itself still fail-fasts on gfx90a.
 - **gfx1250 / RDNA-specific tests** — different arch families (self-skip).
 - **64/128-bit async global→LDS DMA** — CDNA2 only has `buffer_load_dword ... lds`; the
   dwordx2/x4 forms are CDNA3+. `BufferCopyLDS` raises rather than letting the atom reach the
@@ -128,8 +136,10 @@ fails instead of wedging the GPU.
 
 ## Status
 
-All gfx90a bring-up work (Tiers 0–2, int8 enablement, split-K HGEMM port) is **complete**, as is
-the toolchain work needed to express a persistent megakernel on this arch:
+The gfx90a bring-up work (Tiers 0–2, int8 enablement) is **complete**, as is the toolchain work
+needed to express a persistent megakernel on this arch. Two earlier ports were lost in the 0.5.4
+sync because upstream deleted or rewrote the kernels they sat on: the **f16 split-K HGEMM**
+and the **f16/bf16 MoE** (MoE is now gfx94*/gfx95* only). Re-porting either is a new task.
 
 | Capability | State | Coverage |
 |---|---|---|
