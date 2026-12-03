@@ -567,7 +567,18 @@ def test_gpu_post_load_callbacks_keep_distinct_module_state(monkeypatch, tmp_pat
         check=True,
         timeout=60,
     )
-    hip = ctypes.CDLL(str(rocm_path / "lib" / "libamdhip64.so"))
+    # NOTE: the module handle handed to the callback belongs to whichever HIP runtime the JIT
+    # wrapper bound to (a ROCm torch wheel bundles its own copy, loaded before /opt/rocm's).
+    # hipModuleGetGlobal on a handle from another runtime copy returns hipErrorNotFound (500),
+    # so open the library by soname, which resolves to the copy already in the process.
+    for soname in ("libamdhip64.so.7", "libamdhip64.so.6", "libamdhip64.so.5"):
+        try:
+            hip = ctypes.CDLL(soname)
+            break
+        except OSError:
+            continue
+    else:
+        hip = ctypes.CDLL(str(rocm_path / "lib" / "libamdhip64.so"))
     hip.hipModuleGetGlobal.argtypes = [
         ctypes.POINTER(ctypes.c_void_p),
         ctypes.POINTER(ctypes.c_size_t),
