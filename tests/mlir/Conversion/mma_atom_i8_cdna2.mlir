@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Copyright (c) 2025 FlyDSL Project Contributors
-// RUN: %fly-opt %s --fly-rewrite-func-signature --fly-canonicalize --fly-layout-lowering --convert-fly-to-rocdl | FileCheck %s
+// RUN: %fly-opt %s --fly-canonicalize --fly-layout-lowering --convert-fly-to-rocdl | FileCheck %s
 
 // gfx90a (CDNA2) i8 MFMA atoms: narrower K than CDNA3 (4 packed i8 -> i32 operands).
 //   mfma_i32_16x16x16i8 (K=16) and mfma_i32_32x32x8i8 (K=8).
